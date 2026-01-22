@@ -467,4 +467,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"JetlinkProgress", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
     {"JetlinkFetch", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
     {"Version", {PERSISTENT, STRING}},
+    {"TorqueInterceptorEnabled", {PERSISTENT, BOOL}},
+    {"RadarInterceptorEnabled", {PERSISTENT, BOOL}},
+    {"NoMRCC", {PERSISTENT, BOOL}},
+    {"NoFSC", {PERSISTENT, BOOL}},
+    {"BlendedACC", {PERSISTENT, BOOL}},
+    {"ManualTransmission", {PERSISTENT, BOOL}},
 };
