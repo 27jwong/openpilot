@@ -62,6 +62,7 @@ class TogglesLayoutMici(PagedActions):
     enable_openpilot = BigParamControl("enable openpilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use openpilot driver assistance.\n" +
                                                    "Disable to use your car's stock driver assistance.")
+    enable_blended_acc = BigParamControl("blended ACC", "BlendedACC", toggle_callback=restart_needed_callback)
 
     self._scroller.add_widgets([
       self._personality_toggle,
@@ -76,6 +77,7 @@ class TogglesLayoutMici(PagedActions):
       record_front,
       record_mic,
       enable_openpilot,
+      enable_blended_acc,
     ])
 
     # Toggle lists
@@ -90,6 +92,7 @@ class TogglesLayoutMici(PagedActions):
       ("RecordFront", record_front),
       ("RecordAudio", record_mic),
       ("OpenpilotEnabledToggle", enable_openpilot),
+      ("BlendedACC", enable_blended_acc),
     )
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
