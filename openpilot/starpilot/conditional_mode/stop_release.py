@@ -6,7 +6,7 @@ from openpilot.selfdrive.controls.radard import get_RadarState_from_vision
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.conditional_mode.projection import _standstill_path_extent
-from openpilot.starpilot.conditional_mode.stop import FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M
+from openpilot.starpilot.conditional_mode.stop import STOP_MODEL_RELEASE_MARGIN_M
 
 SOURCES = ('carState', 'carControl', 'controlsState', 'selfdriveState', 'radarState', 'modelV2')
 MAX_AGE_NS = 150_000_000
@@ -14,6 +14,7 @@ CLEAR_DWELL_NS = 500_000_000
 MIN_TURN_PATH_M = 45.0
 MIN_TURN_FORWARD_M = 36.0
 MIN_TURN_LEAD_GAP_M = 4.0
+LEAD_PASS_MARGIN_M = 20.0  # Plan must pass the departing lead's current spot by this much.
 
 
 def _supported(cp):
@@ -25,6 +26,17 @@ def _supported(cp):
 
 def owner_for(cp):
   return StoppedLeadRelease() if _supported(cp) else None
+
+
+def _min_release_extent_m(commit_distance_m, leads):
+  """Shortest model path that still proves the committed stop is behind us.
+
+  `leads` are already corroborated departing leads (6.3-18 m, vLead >= 0.6, not
+  braking, model-correlated). A model that follows one of them plans ~40-48 m
+  over its 10 s horizon, so the raw 50 m stop distance alone can never clear.
+  Instead the plan must carry ego past the farthest lead's current position.
+  """
+  return max(commit_distance_m, max(lead.dRel for lead in leads) + LEAD_PASS_MARGIN_M) + STOP_MODEL_RELEASE_MARGIN_M
 
 
 class StoppedLeadRelease:
@@ -64,8 +76,8 @@ class StoppedLeadRelease:
           turn_displacement = y[-1] - y[0]
           turning = (turn_displacement * (-1 if car.leftBlinker else 1) >= 3. and
                      sum(math.hypot(b - a, d - c) for a, b, c, d in zip(x, x[1:], y, y[1:], strict=False)) >= MIN_TURN_PATH_M)
-      minimum_extent = MIN_TURN_FORWARD_M if turning else FROZEN_RAW_STOP_DISTANCE_M + STOP_MODEL_RELEASE_MARGIN_M
-      if extent is None or extent < max(minimum_extent, detector.commit_distance_m + STOP_MODEL_RELEASE_MARGIN_M):
+      # A turn keeps its own floor here; a straight launch is judged against the lead below.
+      if extent is None or turning and extent < max(MIN_TURN_FORWARD_M, detector.commit_distance_m + STOP_MODEL_RELEASE_MARGIN_M):
         self.reset()
         return False
       velocities, times = tuple(model.velocity.x), tuple(ModelConstants.T_IDXS)
@@ -111,6 +123,9 @@ class StoppedLeadRelease:
                   for field in ('dRel', 'yRel', 'vLead', 'aLeadK'))):
             self.reset()
             return False
+      if not turning and extent < _min_release_extent_m(detector.commit_distance_m, [lead for _, lead in leads]):
+        self.reset()
+        return False
       key = (drive_id, cp.carFingerprint, tuple((str(config.safetyModel), config.safetyParam) for config in cp.safetyConfigs),
              turning, tuple((slot, bool(lead.radar), lead.radarTrackId if lead.radar else -1) for slot, lead in leads))
       stamp = int(sm.logMonoTime['modelV2'])
