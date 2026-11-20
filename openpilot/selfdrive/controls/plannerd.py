@@ -398,7 +398,7 @@ def starpilot_main():
   if conditional_host is not None:
     subscribed_services.append('starpilotRadarState')
   optional_slc = slc_lifecycle.source_services() if slc_available else []
-  if force_stop_owner is not None or drive_mode_capable(CP):
+  if (force_stop_owner is not None or drive_mode_capable(CP)) and 'starpilotCarState' not in optional_slc:
     optional_slc.append('starpilotCarState')
   if force_stop_owner is not None and 'slcVisionObservation' not in optional_slc:
     optional_slc.append('slcVisionObservation')
