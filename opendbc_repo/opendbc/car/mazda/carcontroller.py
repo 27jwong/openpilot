@@ -28,9 +28,6 @@ LEAD_ENGAGE_TTC = 12.0  # s to impact
 # nothing else asking for openpilot, takes half again as long
 LEAD_TTC_TRANSITION_SCALE = 0.5
 LEAD_HEADWAY_TRANSITION_SCALE = 1.5
-# MRCC keeps crawl-speed following behind a lead its own radar sees: close in, radar beats
-# vision, and MRCC's stop is far smoother than openpilot's.
-MRCC_CRAWL_SPEED = 6.5 * CV.MPH_TO_MS
 # the most jerk the crossfade itself may add to the command, so two controllers that disagree
 # hand over slowly while two that agree still swap at transition_time
 BLEND_JERK_MAX = 1.2  # m/s^3
@@ -61,7 +58,6 @@ class CarController(CarControllerBase):
     self.blend_coeff = 0.0
     # seconds for a full crossfade in either direction; recomputed every cycle
     self.transition_time = TRANSITION_TIME_MIN
-
 
 
   def update(self, CC, CS, now_nanos):
@@ -185,24 +181,23 @@ class CarController(CarControllerBase):
         # infinite while the lead is not closing, which leaves the headway to trigger alone.
         lead_ttc = self.lead_distance / -self.lead_velocity if lead_status and self.lead_velocity < 0 else math.inf
 
-        mrcc_crawl = CS.out.vEgo < MRCC_CRAWL_SPEED and CS.radar_lead
-
-        # The closest distance setting on the stalk is the driver demanding openpilot long, a
-        # manual override that still hands over in the crawl zone. Resolved experimental mode is
-        # treated like CEM's automatic reasons: in the crawl zone they and the approaching lead
-        # are what traded the car back and forth in the last seconds of a stop.
-        manual_to_op = CS.distance_setting == 1
-        cem_to_op = experimental_mode and not mrcc_crawl
-        ttc_to_op = lead_ttc < LEAD_ENGAGE_TTC and not mrcc_crawl
-        headway_to_op = lead_headway < LEAD_ENGAGE_HEADWAY and not mrcc_crawl
-        blend_to_op = manual_to_op or cem_to_op or ttc_to_op or headway_to_op
+        # The crawl zone (carstate's op_crawl, entered below 6.5 mph) is openpilot's outright: the
+        # stops, the standstill and the launches. A launch therefore never changes hands, and the
+        # only crawl handover is the one on the way down through the entry speed.
+        # The distance setting no longer hands over: the old setting-1 handover sat on the farthest
+        # setting (it was written as "closest" while the direction was read backwards).
+        crawl_to_op = CS.op_crawl
+        cem_to_op = experimental_mode
+        ttc_to_op = lead_ttc < LEAD_ENGAGE_TTC
+        headway_to_op = lead_headway < LEAD_ENGAGE_HEADWAY
+        blend_to_op = crawl_to_op or cem_to_op or ttc_to_op or headway_to_op
 
         # A closing lead shortens the crossfade whatever else is asking; a close one only
-        # lengthens it when it is the sole reason, so it never slows a manual or CEM handover.
+        # lengthens it when it is the sole reason, so it never slows a crawl or CEM handover.
         transition_time = self.transition_time
         if ttc_to_op:
           transition_time *= LEAD_TTC_TRANSITION_SCALE
-        elif headway_to_op and not (manual_to_op or cem_to_op):
+        elif headway_to_op and not (crawl_to_op or cem_to_op):
           transition_time *= LEAD_HEADWAY_TRANSITION_SCALE
 
         # transition_time sets the fastest crossfade; the jerk cap slows it when the two
