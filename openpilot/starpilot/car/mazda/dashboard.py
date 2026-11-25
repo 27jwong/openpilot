@@ -1,4 +1,4 @@
-"""Optional Mazda camera observation; never a longitudinal control grant."""
+"""Optional Mazda camera observation and the GEN2 distance-setting personality; never a longitudinal control grant."""
 import time
 
 from opendbc.car.mazda.values import CAR, MazdaFlags
@@ -14,16 +14,51 @@ def capable(cp):
   return (cp.brand == 'mazda' and cp.carFingerprint in DASHBOARD_CARS and int(cp.flags) == int(MazdaFlags.GEN1) and not cp.notCar)
 
 
+def gen2(cp):
+  return cp.brand == 'mazda' and bool(int(cp.flags) & int(MazdaFlags.GEN2)) and not cp.notCar
+
+
 def compose(cp, parsed, state, message, *, car_state_stamp):
   if not capable(cp):
     return message
   return write_stop_sign(parsed, state, message, car_state_stamp=car_state_stamp)
 
 
-def write_stop_sign(parsed, state, message, *, car_state_stamp):
+def _companion(state, message, car_state_stamp):
   if message is None:
     message = messaging.new_message('starpilotCarState', valid=bool(state.canValid), logMonoTime=car_state_stamp)
     message.starpilotCarState.sourceCarStateMonoTime = car_state_stamp
+  return message
+
+
+# DISTANCE_SETTING (4 closest .. 1 farthest) -> LongitudinalPersonality (0 aggressive, 1 standard, 2 relaxed).
+# The closest setting is where the driver spends most of the time, so it carries the everyday personality.
+SETTING_PERSONALITY = {4: 0, 3: 1, 2: 2, 1: 2}
+
+
+class DistancePersonality:
+  """GEN2 openpilot long: the car's distance setting picks the driving personality whenever it changes,
+  including the first reading after main comes on. A personality chosen in between (a Wheel Controls
+  press at the closest setting, the settings screen) holds until the setting moves again."""
+
+  def __init__(self):
+    self.setting = None
+
+  def update(self, cp, parsed, state, params):
+    """Returns the personality it saved, or None."""
+    if not (gen2(cp) and cp.openpilotLongitudinalControl) or not state.canValid or state.canTimeout:
+      return None
+    setting = getattr(parsed, 'distance_setting', 0)
+    previous, self.setting = self.setting, setting
+    personality = SETTING_PERSONALITY.get(setting)
+    if personality is None or setting == previous or params.get_bool("SafeMode"):
+      return None
+    params.put("LongitudinalPersonality", personality)  # selfdrived re-reads it every 0.1 s
+    return personality
+
+
+def write_stop_sign(parsed, state, message, *, car_state_stamp):
+  message = _companion(state, message, car_state_stamp)
   # Missing or stale optional camera data must not invalidate unrelated evidence.
   message.starpilotCarState.dashboardStopSign = 0
   before = time.monotonic_ns()
