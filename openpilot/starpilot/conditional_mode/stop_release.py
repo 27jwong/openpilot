@@ -83,7 +83,9 @@ class StoppedLeadRelease:
         return False
       extent = _standstill_path_extent(model)
       turning = False
-      if extent is not None and car.leftBlinker != car.rightBlinker:
+      # Upstream's signalled-turn floors are stricter than the Mazda's own (4 m gap, 36 m path), so a Mazda keeps one rule.
+      mazda = str(cp.carFingerprint).startswith('MAZDA')
+      if extent is not None and not mazda and car.leftBlinker != car.rightBlinker:
         x, y = tuple(model.position.x), tuple(model.position.y)
         if len(x) == len(y) and all(math.isfinite(v) for v in y):
           turn_displacement = y[-1] - y[0]
@@ -95,7 +97,7 @@ class StoppedLeadRelease:
         return False
       velocities, times = tuple(model.velocity.x), tuple(ModelConstants.T_IDXS)
       # A Mazda's standstill jitter needs the lower floor; other cars keep upstream's.
-      floor = MODEL_SPEED_FLOOR_MPS if str(cp.carFingerprint).startswith('MAZDA') else -.05
+      floor = MODEL_SPEED_FLOOR_MPS if mazda else -.05
       # A stationary Model Y can predict a few centimeters of reverse motion at launch.
       prefix_noise = cp.carFingerprint == 'TESLA_MODEL_Y' and min(model.position.x) >= -.03
       prefix_min_velocity = -.09 if turning else -.08
