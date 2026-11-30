@@ -1,4 +1,6 @@
 """CX-30 (GEN2) longitudinal tune: the PI gains and output shaping identified from its logs."""
+import math
+
 import numpy as np
 
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -30,6 +32,63 @@ ERROR_FILTER_BYPASS = 1.5
 # measured at -0.20 m/s^2 on average during hard braking, which lands as a jab. Bound it to roughly the
 # authority the old kp=0/ki=0.1 loop had.
 MAX_BRAKE_OVERSHOOT = 0.10
+
+# The bound above exists for the PI's lead over the car's lag, so it can't tell that lead from a car that
+# really isn't braking as hard as it was told. Route 0000002b 2:37.3-2:39.0 (24 mph, lead slowing to a stop):
+# cresting a hill the car delivered -0.4..-0.6 for -1.13..-1.26 sent, 0.5-0.6 m/s^2 short of what its own
+# response to those commands predicts, and the command sat at exactly target - 0.10 for 1.5 s. The driver
+# braked at 2:41.5 with the lead 5.6 m ahead. So the feedforward carries the shortfall, as measured: how far
+# aEgo falls short of the car's known response to what was actually sent, a 0.15 s dead time and a 0.4 s lag
+# (fitted against aEgo, the same plant the gains were tuned on). While the car follows that response, which is
+# all the PI's lead over the lag is, nothing changes and the bound holds. Replayed with these gains from 2:37
+# (the car's measured shortfall added back in), the car stops 1.4 m from the lead instead of reaching it, and
+# over the whole drive the felt jabs (car 0.25+ past the plan for 0.2 s+) stay at 4.
+RESPONSE_DEAD_FRAMES = round(0.15 / DT_CTRL)
+RESPONSE_LAG = 0.40  # s
+RESPONSE_WARMUP_FRAMES = round(0.60 / DT_CTRL)  # the dead time and most of a lag before the model is trusted
+SHORTFALL_RC = 0.30  # s: aEgo noise is 0.05-0.15 m/s^2 per frame
+SHORTFALL_DEADBAND = 0.10  # m/s^2: model error left over at steady braking (median -0.06, p95 +0.10-0.16)
+SHORTFALL_COMPENSATION_MAX = 0.50  # m/s^2
+SHORTFALL_FULL = 0.6  # m/s^2 of braking asked for at which the compensation is complete
+# Not at stop-and-go speeds: stops, creep and launch lurches are tuned without it.
+SHORTFALL_SPEED_BP = [4.0, 6.0]  # m/s
+
+
+class CarResponse:
+  """What aEgo should be given the commands actually sent, and how far the car is falling short of it."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self) -> None:
+    self.expected: list[float] = []
+    self.model = 0.0
+    self.shortfall = FirstOrderFilter(0.0, SHORTFALL_RC, DT_CTRL, initialized=False)
+    self.frames = 0
+    self.returned: float | None = None
+
+  def update(self, sent: float, a_ego: float, expected_delivery: float | None) -> None:
+    """One control frame: sent is last frame's command, expected_delivery what the car should make of it."""
+    if self.returned is None or expected_delivery is None or not abs(sent - self.returned) < 1e-6:
+      # first frame, or frames this loop didn't shape (stop, start) or a command it didn't send: start over
+      self.reset()
+      self.model = float(a_ego)
+      self.shortfall.x = 0.0
+      self.shortfall.initialized = True
+      return
+    self.expected.append(float(expected_delivery))
+    del self.expected[:-(RESPONSE_DEAD_FRAMES + 1)]
+    if len(self.expected) > RESPONSE_DEAD_FRAMES:
+      self.model += DT_CTRL / RESPONSE_LAG * (self.expected[0] - self.model)
+    self.frames += 1
+    self.shortfall.update(float(a_ego) - self.model)
+
+  def compensation(self, target: float, speed: float) -> float:
+    """m/s^2 of extra braking to send for the car's measured shortfall, while braking is asked for."""
+    if target >= 0.0 or self.frames < RESPONSE_WARMUP_FRAMES:
+      return 0.0
+    short = min(max(float(self.shortfall.x) - SHORTFALL_DEADBAND, 0.0), SHORTFALL_COMPENSATION_MAX)
+    return short * min(1.0, -target / SHORTFALL_FULL) * float(np.interp(speed, SHORTFALL_SPEED_BP, [0.0, 1.0]))
 
 # At standstill a planner "go" has to hold this long before openpilot leaves its stop. GEN2 reports
 # no cruise standstill under openpilot long, so one frame of not-should-stop is otherwise enough,
@@ -74,16 +133,22 @@ class Gen2LongitudinalPolicy:
     self.pid = None
     self.error_filter = FirstOrderFilter(0.0, ERROR_FILTER_RC, DT_CTRL, initialized=False)
     self.error_delta = 0.0
+    self.response = CarResponse()
+    self.accel_limits = (-math.inf, math.inf)
+    self.expected_delivery: float | None = None
 
   def reset(self) -> None:
     self.error_filter.initialized = False
     self.error_delta = 0.0
+    self.response.reset()
+    self.expected_delivery = None
 
   def stop_policy(self) -> Gen2StopPolicy:
     return Gen2StopPolicy()
 
   def feedforward(self, target: float, speed: float, last_output: float) -> float:
-    return target
+    # the error stays target - aEgo; only the command carries the car's measured braking shortfall
+    return target - self.response.compensation(target, speed)
 
   def prepare_pid(self, pid, target: float, error: float, speed: float,
                   last_output: float, accel_limits: tuple[float, float], *,
@@ -91,6 +156,8 @@ class Gen2LongitudinalPolicy:
     # LongControl hands the PID the raw error, so the filtered part of it is applied to the output in
     # shape_output instead: the P term is linear in the error, and the integrator averages the noise out.
     self.pid = pid
+    self.accel_limits = accel_limits
+    self.response.update(float(last_output), float(target) - float(error), self.expected_delivery)
     if abs(error) > ERROR_FILTER_BYPASS:
       self.error_filter.x = float(error)
       self.error_filter.initialized = True
@@ -110,11 +177,15 @@ class Gen2LongitudinalPolicy:
     # while the planner asked for gas, and the clamp snapped the command up in one frame (-0.66 to
     # -0.10) the moment the target dipped below zero. That bit after the CX-30's launch lurch and
     # after every stretch of MRCC driving, when the integrator had wound against MRCC's own accel.
+    # The measured shortfall (CarResponse above) moves the floor with the command, and is zero at a zero target too.
     if self.pid is not None:
-      floor = min(target, 0.0) - MAX_BRAKE_OVERSHOOT
+      floor = min(target - self.response.compensation(target, speed), 0.0) - MAX_BRAKE_OVERSHOOT
       if output < floor:
         self.pid.i += floor - output
         output = floor
+    # what LongControl will send (it clips to the same limits), and what the car should make of it
+    self.response.returned = min(max(output, self.accel_limits[0]), self.accel_limits[1])
+    self.expected_delivery = self.response.returned
     return output
 
 
