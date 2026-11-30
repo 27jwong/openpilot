@@ -5,8 +5,8 @@ import pytest
 
 from opendbc.car.mazda.gen2_longitudinal import friction_brake_onset
 from opendbc.car.mazda.values import MazdaSafetyFlags
-from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, ApproachCoast, ApproachLead, coast_accel,
-                                                             lead_from, owner_for, speed_ceiling)
+from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, CLOSING_DONE, ApproachCoast, ApproachLead,
+                                                             GapRate, coast_accel, lead_from, mpc_gap, owner_for, speed_ceiling)
 
 DT = 0.05
 FOLLOW = 0.9
@@ -39,16 +39,86 @@ def test_owner_is_mazda_gen2_long_only():
   assert owner_for(cp(brand='toyota'), DT) is None
 
 
-def test_ceiling_is_the_speed_coasting_brings_down_to_the_lead_at_the_following_distance():
-  lead = ApproachLead(80.0, 18.0)
+def slow_down(d, v, v_lead, decel, dt=0.01):
+  """Smallest margin over the MPC's desired gap while slowing at decel to the lead's speed."""
+  worst = d - mpc_gap(v, v_lead, FOLLOW, STOP)
+  while v > v_lead:
+    v = max(v - decel * dt, v_lead)
+    d -= (v - v_lead) * dt
+    worst = min(worst, d - mpc_gap(v, v_lead, FOLLOW, STOP))
+  return worst
+
+
+@pytest.mark.parametrize('d, v_lead', ((80.0, 18.0), (120.0, 28.0), (60.0, 12.0)))
+def test_ceiling_is_the_fastest_speed_that_coasting_keeps_outside_the_mpcs_gap(d, v_lead):
   decel = 0.33
-  v_max = speed_ceiling(lead, FOLLOW, STOP, decel)
-  # coasting at the planned share from v_max closes exactly the excess over the steady gap
-  excess = 80.0 - (FOLLOW * 18.0 + STOP)
-  assert (v_max - 18.0) ** 2 / (2 * COAST_SHARE * decel) == pytest.approx(excess)
-  # at or inside the steady gap the ceiling is the lead's own speed
-  assert speed_ceiling(ApproachLead(FOLLOW * 18.0 + STOP, 18.0), FOLLOW, STOP, decel) == pytest.approx(18.0)
-  assert speed_ceiling(ApproachLead(5.0, 18.0), FOLLOW, STOP, decel) == pytest.approx(18.0)
+  v_max = speed_ceiling(ApproachLead(d, v_lead), FOLLOW, STOP, decel)
+  assert v_max > v_lead
+  # slowing at the planned share from v_max never takes the gap inside the MPC's desired distance ...
+  assert slow_down(d, v_max, v_lead, COAST_SHARE * decel) >= -0.05
+  # ... and 0.3 m/s more would
+  assert slow_down(d, v_max + 0.3, v_lead, COAST_SHARE * decel) < 0.0
+
+
+def test_ceiling_includes_the_mpcs_room_for_closing():
+  # long_mpc keeps t_follow*v + 6 + (v^2 - v_lead^2) / 5: at the lead's speed that is just the following distance
+  assert mpc_gap(20.0, 20.0, FOLLOW, STOP) == pytest.approx(FOLLOW * 20.0 + STOP)
+  assert mpc_gap(32.8, 29.95, FOLLOW, STOP) == pytest.approx(FOLLOW * 32.8 + STOP + 35.8, abs=0.1)
+  # at or inside the following distance the ceiling is the lead's own speed
+  assert speed_ceiling(ApproachLead(FOLLOW * 18.0 + STOP, 18.0), FOLLOW, STOP, 0.33) == pytest.approx(18.0)
+  assert speed_ceiling(ApproachLead(5.0, 18.0), FOLLOW, STOP, 0.33) == pytest.approx(18.0)
+
+
+def test_route_00000034_26_40_lifts_off_before_the_mpc_starts_braking():
+  # 73 mph, camera lead 67 mph 75 m ahead: the first version still allowed 74 mph here (it aimed at the
+  # following distance, 31 m); the MPC braked at -0.45 to -0.6 from 70 m on
+  v, v_lead, follow, coast = 32.8, 29.95, 0.85, -coast_accel(32.8, 0.0)
+  first_version = v_lead + math.sqrt(2 * COAST_SHARE * coast * (75.0 - (follow * v_lead + STOP)))
+  assert first_version > v
+  ac = ApproachCoast(DT)
+  out, d = 0.0, 75.0
+  for _ in range(40):
+    out = ac.step([ApproachLead(d, v_lead)], v, 0.0, follow, STOP, 2.0, out, blocked=False)
+    d -= (v - v_lead) * DT
+  assert ac.lifted and coast_accel(v, 0.0) <= out < -0.2
+
+
+def test_gap_rate_measures_closing_from_the_gap_and_restarts_on_another_car():
+  gr = GapRate(DT)
+  out = None
+  for k in range(gr.n):
+    out = gr.update(100.0 - 2.0 * k * DT, 1.0)  # camera says 1 m/s, the gap closes at 2
+  assert out == pytest.approx(2.0)
+  assert gr.update(60.0, 1.0) is None  # 38 m jump: a different car, start over
+
+
+def test_a_lead_closing_faster_than_the_camera_says_lifts_earlier():
+  # the camera reads 1 m/s of closing, the gap is shrinking at 3 m/s: the ceiling uses 3
+  def run(rate):
+    ac = ApproachCoast(DT)
+    out, d = 0.0, 90.0
+    for _ in range(100):
+      out = ac.step([ApproachLead(d, 24.0)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
+      d -= rate * DT
+    return out
+  assert run(1.0) > 0.0  # gap trend agrees: room to spare, cruise may still accelerate
+  assert run(3.0) < 0.0  # gap trend says closing 3 m/s: lift
+
+
+def test_once_lifted_no_throttle_until_the_closing_ends():
+  ac = ApproachCoast(DT)
+  out = 0.0
+  for _ in range(60):
+    out = ac.step([ApproachLead(50.0, 20.0)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
+  assert ac.lifted and out < 0.0
+  # the camera now says the lead is barely slower and far enough for throttle: still no throttle
+  for _ in range(200):
+    out = ac.step([ApproachLead(90.0, 24.5)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
+  assert ac.lifted and out == pytest.approx(0.0)
+  # closing over: the lift ends and cruise gets its throttle back
+  for _ in range(200):
+    out = ac.step([ApproachLead(90.0, 25.0 - CLOSING_DONE / 2)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
+  assert not ac.lifted and out > 0.5
 
 
 def test_route_0000002a_18_19_lifts_off_instead_of_gassing_toward_the_slowing_lead():
@@ -63,7 +133,11 @@ def test_a_far_or_faster_lead_leaves_cruise_alone():
   ac = ApproachCoast(DT)
   assert settle(ac, [ApproachLead(150.0, 28.0)], 29.5) > 0.5  # 150 m, 1.5 m/s slower: cruise may still accelerate
   ac = ApproachCoast(DT)
-  assert settle(ac, [ApproachLead(30.0, 25.0)], 22.0) > 0.5  # pulling away
+  out, d = 0.0, 30.0
+  for _ in range(200):  # pulling away
+    out = step(ac, [ApproachLead(d, 25.0)], 22.0, out)
+    d += 3.0 * DT
+  assert out > 0.5
 
 
 def test_never_asks_for_less_than_coasting_and_lifts_off_at_cruise_jerk():
@@ -74,10 +148,11 @@ def test_never_asks_for_less_than_coasting_and_lifts_off_at_cruise_jerk():
   assert out == pytest.approx(coast_accel(25.0, 0.0)) and out >= friction_brake_onset(25.0, 0.0) + COAST_MARGIN - 1e-9
 
 
-def test_the_slowest_ceiling_of_two_leads_wins():
-  near_slow, far_fast = ApproachLead(40.0, 12.0), ApproachLead(90.0, 25.0)
-  a = settle(ApproachCoast(DT), [near_slow, far_fast], 20.0)
-  b = settle(ApproachCoast(DT), [near_slow], 20.0)
+def test_only_the_nearest_lead_bounds_the_throttle():
+  # radard's second lead is the same car ~98% of the time on the CX-30; its raw speed is not used
+  near, far_slow = ApproachLead(80.0, 24.0), ApproachLead(85.0, 15.0)
+  a = settle(ApproachCoast(DT), [near, far_slow], 25.0)
+  b = settle(ApproachCoast(DT), [near], 25.0)
   assert a == pytest.approx(b)
 
 
