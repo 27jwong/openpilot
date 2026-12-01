@@ -5,8 +5,9 @@ import pytest
 
 from opendbc.car.mazda.gen2_longitudinal import friction_brake_onset
 from opendbc.car.mazda.values import MazdaSafetyFlags
-from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, CLOSING_DONE, ApproachCoast, ApproachLead,
-                                                             GapRate, coast_accel, lead_from, mpc_gap, owner_for, speed_ceiling)
+from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, CLOSING_DONE, ENGAGE_CLOSING, ENGAGE_MARGIN_TIME,
+                                                             ApproachCoast, ApproachLead, GapRate, coast_accel, lead_from, mpc_gap,
+                                                             owner_for, speed_ceiling)
 
 DT = 0.05
 FOLLOW = 0.9
@@ -18,10 +19,24 @@ def step(ac, leads, v, prev, pitch=0.0, blocked=False, accel_max=2.0):
 
 
 def settle(ac, leads, v, prev=0.0, n=200):
+  """n frames; the planner's previous output is the candidate's while it has one, else prev. Returns the last."""
   out = prev
   for _ in range(n):
-    out = step(ac, leads, v, out)
+    out = step(ac, leads, v, prev if out is None else out)
   return out
+
+
+def lift(ac, v, v_lead, d=None, prev=0.0):
+  """Close on a lead from far enough back that a lift starts, until it does; returns (output, gap)."""
+  d = mpc_gap(v, v_lead, FOLLOW, STOP) + 2 * ENGAGE_MARGIN_TIME * v if d is None else d
+  out = prev
+  for _ in range(400):
+    r = step(ac, [ApproachLead(d, v_lead)], v, out)
+    out = out if r is None else r
+    d -= (v - v_lead) * DT
+    if ac.lifted:
+      return out, d
+  raise AssertionError('never lifted')
 
 
 def test_brake_onset_matches_the_route_29_fit():
@@ -69,18 +84,29 @@ def test_ceiling_includes_the_mpcs_room_for_closing():
   assert speed_ceiling(ApproachLead(5.0, 18.0), FOLLOW, STOP, 0.33) == pytest.approx(18.0)
 
 
-def test_route_00000034_26_40_lifts_off_before_the_mpc_starts_braking():
+def test_route_00000034_26_40_slow_highway_close_is_left_to_the_mpc():
   # 73 mph, camera lead 67 mph 75 m ahead: the first version still allowed 74 mph here (it aimed at the
-  # following distance, 31 m); the MPC braked at -0.45 to -0.6 from 70 m on
+  # following distance, 31 m). The MPC-gap ceiling would only lift ~5 m outside the MPC's distance at this
+  # closing, which is where steady following lives, so since route 00000038 a lift has to start
+  # ENGAGE_MARGIN_TIME further out and this slow close is the MPC's again (as before 11-30).
   v, v_lead, follow, coast = 32.8, 29.95, 0.85, -coast_accel(32.8, 0.0)
   first_version = v_lead + math.sqrt(2 * COAST_SHARE * coast * (75.0 - (follow * v_lead + STOP)))
   assert first_version > v
   ac = ApproachCoast(DT)
-  out, d = 0.0, 75.0
-  for _ in range(40):
-    out = ac.step([ApproachLead(d, v_lead)], v, 0.0, follow, STOP, 2.0, out, blocked=False)
+  out, d = 0.0, 110.0
+  while d > 75.0:
+    r = ac.step([ApproachLead(d, v_lead)], v, 0.0, follow, STOP, 2.0, out, blocked=False)
+    out = out if r is None else r
     d -= (v - v_lead) * DT
-  assert ac.lifted and coast_accel(v, 0.0) <= out < -0.2
+  assert not ac.lifted and r is None
+  # the same gap closing at 6 m/s is an approach: lifted well before the MPC's distance
+  ac = ApproachCoast(DT)
+  out, d = 0.0, 150.0
+  while d > 75.0 and not ac.lifted:
+    r = ac.step([ApproachLead(d, v - 6.0)], v, 0.0, follow, STOP, 2.0, out, blocked=False)
+    out = out if r is None else r
+    d -= 6.0 * DT
+  assert ac.lifted and d > mpc_gap(v, v - 6.0, follow, STOP)
 
 
 def test_gap_rate_measures_closing_from_the_gap_and_restarts_on_another_car():
@@ -107,24 +133,30 @@ def test_a_lead_closing_faster_than_the_camera_says_lifts_earlier():
 
 def test_once_lifted_no_throttle_until_the_closing_ends():
   ac = ApproachCoast(DT)
-  out = 0.0
-  for _ in range(60):
-    out = ac.step([ApproachLead(50.0, 20.0)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
+  out, _ = lift(ac, 25.0, 20.0)
+  out = settle(ac, [ApproachLead(50.0, 20.0)], 25.0, prev=out, n=60)
   assert ac.lifted and out < 0.0
   # the camera now says the lead is barely slower and far enough for throttle: still no throttle
   for _ in range(200):
     out = ac.step([ApproachLead(90.0, 24.5)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
   assert ac.lifted and out == pytest.approx(0.0)
-  # closing over: the lift ends and cruise gets its throttle back
+  # closing over: the lift ends and the throttle goes back to the MPC and cruise at cruise jerk
+  outs = []
   for _ in range(200):
-    out = ac.step([ApproachLead(90.0, 25.0 - CLOSING_DONE / 2)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False)
-  assert not ac.lifted and out > 0.5
+    outs.append(ac.step([ApproachLead(90.0, 25.0 - CLOSING_DONE / 2)], 25.0, 0.0, FOLLOW, STOP, 2.0, out, blocked=False))
+    if outs[-1] is None:
+      break
+    out = outs[-1]
+  assert not ac.lifted and outs[-1] is None and max(o for o in outs if o is not None) > 1.5
 
 
 def test_route_0000002a_18_19_lifts_off_instead_of_gassing_toward_the_slowing_lead():
-  # 18:24: 47 mph, lead 63 m ahead at 35 mph, base asked +0.0 to cruise and then braked to -1.0
+  # 18:16-18:24: 47 mph closing on a lead at 35 mph from ~100 m; base gave it gas, then asked +0.0 at 63 m
+  # and braked to -1.0
   ac = ApproachCoast(DT)
-  out = settle(ac, [ApproachLead(63.0, 15.6)], 21.1, prev=0.05)
+  out, d = lift(ac, 21.1, 15.6, d=100.0, prev=0.3)
+  assert d > 63.0  # lifted before the gap got that short
+  out = settle(ac, [ApproachLead(63.0, 15.6)], 21.1, prev=out)
   assert out == pytest.approx(coast_accel(21.1, 0.0))
   assert out > friction_brake_onset(21.1, 0.0)  # coasting, not braking
 
@@ -135,16 +167,17 @@ def test_a_far_or_faster_lead_leaves_cruise_alone():
   ac = ApproachCoast(DT)
   out, d = 0.0, 30.0
   for _ in range(200):  # pulling away
-    out = step(ac, [ApproachLead(d, 25.0)], 22.0, out)
+    out = step(ac, [ApproachLead(d, 25.0)], 22.0, 0.0)
     d += 3.0 * DT
-  assert out > 0.5
+  assert out is None
 
 
 def test_never_asks_for_less_than_coasting_and_lifts_off_at_cruise_jerk():
   ac = ApproachCoast(DT)
-  first = step(ac, [ApproachLead(25.0, 10.0)], 25.0, 0.4)  # well over the ceiling
-  assert first == pytest.approx(0.4 - 0.8 * DT)  # cruise's jerk limit at 25 m/s
-  out = settle(ac, [ApproachLead(25.0, 10.0)], 25.0, prev=first)
+  # 120 m back closing at 10 m/s: well over the ceiling at once
+  first = step(ac, [ApproachLead(150.0, 15.0)], 25.0, 0.4)
+  assert ac.lifted and first == pytest.approx(0.4 - 0.8 * DT)  # cruise's jerk limit at 25 m/s
+  out = settle(ac, [ApproachLead(150.0, 15.0)], 25.0, prev=first)
   assert out == pytest.approx(coast_accel(25.0, 0.0)) and out >= friction_brake_onset(25.0, 0.0) + COAST_MARGIN - 1e-9
 
 
@@ -158,21 +191,23 @@ def test_only_the_nearest_lead_bounds_the_throttle():
 
 def test_a_lead_that_blinks_out_hands_the_throttle_back_at_cruise_jerk():
   ac = ApproachCoast(DT)
-  coast = settle(ac, [ApproachLead(25.0, 10.0)], 25.0, prev=0.0)
+  coast = settle(ac, [ApproachLead(150.0, 15.0)], 25.0, prev=0.0)
   out = step(ac, [], 25.0, coast)  # one frame without the lead
   assert out == pytest.approx(coast + 0.8 * DT)
-  assert step(ac, [ApproachLead(25.0, 10.0)], 25.0, out) == pytest.approx(coast)  # back, no jump either way
+  out = step(ac, [ApproachLead(150.0, 15.0)], 25.0, out)  # back: lifts again at cruise jerk, no jump either way
+  assert out == pytest.approx(coast)
   # gone for good: rises to accel_max at cruise jerk, then the candidate drops out
   outs = []
   for _ in range(200):
-    outs.append(step(ac, [], 25.0, coast, accel_max=0.5))
+    outs.append(step(ac, [], 25.0, outs[-1] if outs and outs[-1] is not None else coast, accel_max=0.5))
     if outs[-1] is None:
       break
   assert outs[-1] is None and all(b - a <= 0.8 * DT + 1e-9 for a, b in zip(outs[:-2], outs[1:-1], strict=True))
   # slowing below MIN_SPEED releases the same way
   ac = ApproachCoast(DT)
-  coast = settle(ac, [ApproachLead(25.0, 5.0)], 9.0, prev=0.0)
-  assert step(ac, [ApproachLead(25.0, 5.0)], 7.9, coast) > coast
+  coast = settle(ac, [ApproachLead(60.0, 5.0)], 9.0, prev=0.0)
+  assert ac.lifted and coast < 0.0
+  assert step(ac, [ApproachLead(60.0, 5.0)], 7.9, coast) > coast
 
 
 @pytest.mark.parametrize('kwargs', (
@@ -196,3 +231,38 @@ def test_lead_from_rejects_absent_unsure_and_broken_leads():
   assert lead_from(lead(modelProb=0.3)) is None
   assert lead_from(lead(dRel=math.nan)) is None
   assert lead_from(SimpleNamespace()) is None
+
+
+def test_route_00000038_following_at_the_mpcs_distance_never_lifts():
+  # 7:28-12:53 at 60-76 mph: following 32-56 m back (the MPC's own distance, within a few metres) while the camera's
+  # lead speed wandered 1-4 mph either way. The ceiling sat on the lead's speed, so every wobble flipped it between
+  # coasting (-0.45) and the MPC's +0.3-0.4: the car rubberbanded. Following is the MPC's; no lift starts.
+  ac = ApproachCoast(DT)
+  v = 31.3
+  base = mpc_gap(v, v, FOLLOW, STOP)
+  outs = []
+  for k in range(1200):
+    wobble = 1.2 * math.sin(2 * math.pi * k * DT / 8.0)  # +/-2.7 mph over 8 s
+    outs.append(step(ac, [ApproachLead(base + 4.0 * math.sin(2 * math.pi * k * DT / 13.0), v + wobble)], v, 0.3))
+  assert not ac.lifted and all(o is None for o in outs)
+
+
+def test_a_lift_needs_closing_and_room():
+  v = 30.0
+  far = mpc_gap(v, v - 2.0, FOLLOW, STOP) + 1.5 * ENGAGE_MARGIN_TIME * v
+  # barely closing: the MPC's business
+  ac = ApproachCoast(DT)
+  settle(ac, [ApproachLead(far, v - 0.5 * ENGAGE_CLOSING)], v, n=100)
+  assert not ac.lifted
+  # closing, but already near the MPC's distance: the MPC's business too
+  ac = ApproachCoast(DT)
+  assert settle(ac, [ApproachLead(mpc_gap(v, v - 2.0, FOLLOW, STOP) + 3.0, v - 2.0)], v, n=100) is None
+  assert not ac.lifted
+  # closing from well back: lifts, and keeps the lift all the way into the MPC's distance
+  ac = ApproachCoast(DT)
+  out, d = lift(ac, v, v - 5.0, d=mpc_gap(v, v - 5.0, FOLLOW, STOP) + 60.0)
+  assert d > mpc_gap(v, v - 5.0, FOLLOW, STOP) + ENGAGE_MARGIN_TIME * v
+  while d > mpc_gap(v, v - 5.0, FOLLOW, STOP) - 5.0:
+    out = step(ac, [ApproachLead(d, v - 5.0)], v, out)
+    d -= 5.0 * DT
+  assert ac.lifted and out < 0.0

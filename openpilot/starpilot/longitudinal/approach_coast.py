@@ -29,6 +29,15 @@ Replayed closed loop on 9 drives (routes 25-2c, 33, 34; 188 min of op long): bra
 began past 70 m: applications 52 -> 38, brake effort -46%; all brake applications 11.3 -> 10.3 per 10 km;
 time under 0.8 s headway 24.9 -> 18.2 s/h; 560 m more road given up in 240 km. COAST_SHARE 0.2 did the same
 with more road given up, 0.5 lifted too late; without the lead-speed low-pass the approach braking came back.
+
+That version rubberbanded on the highway (route 00000038, 11-30): inside or near the MPC's own distance the
+ceiling is the lead's speed, so in steady following at 60-76 mph it became a speed-matching loop on the
+camera's wandering lead speed: -0.45 coasting, then the MPC's +0.3-0.4, every 5-10 s, often with the gap
+holding steady or opening. It owned 40% of highway following in replay. Now a lift starts only for a lead
+still ENGAGE_MARGIN_TIME beyond the MPC's distance and being closed on; following is the MPC's. Replay (the
+9 drives plus 38): it owns ~0% of following, 1-6 s accel churn 0.127 -> 0.094 (no lift rule: 0.094),
+approach braking effort 94 -> 106 (no lift rule 187, the version before 158). Given back: slow highway
+closes (34 26:40, 2.85 m/s) are the MPC's again, and time under 0.8 s headway 16 -> 38 s/h (no rule: 39).
 """
 from collections import deque
 from dataclasses import dataclass
@@ -49,6 +58,9 @@ MIN_COAST_DECEL = 0.05  # m/s^2, so a steep downhill still leaves a ceiling
 LEAD_SPEED_TAU = 1.0  # s, low-pass on the camera lead speed the ceiling uses
 GAP_RATE_WINDOW = 3.0  # s of gap history for the measured closing speed
 CLOSING_DONE = 0.3  # m/s, closing below this ends a lift
+ENGAGE_CLOSING = 0.75  # m/s of closing before a lift can start
+ENGAGE_MARGIN_TIME = 0.6  # s at the current speed: the gap beyond mpc_gap a lift has to start from
+ENGAGE_MARGIN_MIN = 10.0  # m
 JERK_BP = [0., 10.0, 25., 40.]  # base's A_CRUISE_MAX_BP / J_CRUISE_VALS: cruise's own jerk limit
 JERK_V = [1.6, 1.2, 0.8, 0.6]
 
@@ -159,26 +171,36 @@ class ApproachCoast:
     if blocked or not all(math.isfinite(x) for x in (v_ego, pitch, follow_s, stop_distance, accel_max, previous_target)):
       self.reset()
       return None
+    approaching = False
     if leads and v_ego >= MIN_SPEED:
-      coast = coast_accel(v_ego, pitch)
       # the nearest lead only: radard's second lead is the same car ~98% of the time on the CX-30, and its
       # unfiltered speed would bring back the wander the filter takes out
       v_lead = self._lead_speed(leads[0], v_ego)
-      error = speed_ceiling(ApproachLead(leads[0].d_rel, v_lead), follow_s, stop_distance, -coast) - v_ego
-      target = float(np.clip(error / RESPONSE_TIME if error > 0.0 else error, coast, max(accel_max, coast)))
-      # once lifted for this lead, no throttle back on until the closing is over
-      if error < 0.0:
-        self.lifted = True
-      elif v_ego - v_lead < CLOSING_DONE:
-        self.lifted = False
+      closing = v_ego - v_lead
       if self.lifted:
-        target = min(target, 0.0)
-    elif self.accel is None or self.accel >= accel_max:
-      self.reset()
-      return None
+        # once lifted for this lead, no throttle back on until the closing is over
+        self.lifted = approaching = closing >= CLOSING_DONE
+      else:
+        # Following at the MPC's own distance is the MPC's: the ceiling sits on the lead's speed there, so the
+        # camera's lead-speed wander would flip it between coasting and throttle every few seconds (route
+        # 00000038). Only a lead still well beyond that distance, and being closed on, starts a lift.
+        margin = leads[0].d_rel - mpc_gap(v_ego, max(v_lead, 0.0), follow_s, stop_distance)
+        approaching = closing >= ENGAGE_CLOSING and margin >= max(ENGAGE_MARGIN_MIN, ENGAGE_MARGIN_TIME * v_ego)
+      if approaching:
+        coast = coast_accel(v_ego, pitch)
+        error = speed_ceiling(ApproachLead(leads[0].d_rel, v_lead), follow_s, stop_distance, -coast) - v_ego
+        target = float(np.clip(error / RESPONSE_TIME if error > 0.0 else error, coast, max(accel_max, coast)))
+        if error < 0.0:
+          self.lifted = True
+        if self.lifted:
+          target = min(target, 0.0)
     else:
       self.v_lead, self.lifted = None, False
       self.gap_rate.reset()
+    if not approaching:
+      if self.accel is None or self.accel >= accel_max:
+        self.accel = None
+        return None
       target = accel_max
     # cruise's jerk limit, from wherever the planner's output is now, so lifting off is as smooth as cruise
     jerk = float(np.interp(v_ego, JERK_BP, JERK_V)) * self.dt
