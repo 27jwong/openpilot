@@ -37,9 +37,9 @@ def test_cx30_stock_uses_the_town_curve_in_town_and_the_highway_curve_on_the_hig
 
 def test_cx30_highway_torque_is_capped_at_full_scale(monkeypatch):
   control, vm = controller(CAR.MAZDA_CX_30)
-  # 2.5 m/s^2 is inside the town curve's limits but past full torque on the highway curve
-  assert control.pid.pos_limit > 2.5
-  torque, _ = torque_for(control, vm, 30.0, 2.5, monkeypatch)
+  # 2.7 m/s^2 is inside the town curve's limits but past full torque on the highway curve
+  assert control.pid.pos_limit > 2.7
+  torque, _ = torque_for(control, vm, 30.0, 2.7, monkeypatch)
   assert torque == pytest.approx(control.steer_max)
 
 

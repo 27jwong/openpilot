@@ -12,21 +12,22 @@ from openpilot.common.params import Params
 
 NON_LINEAR_TORQUE_PARAMS = {
   CAR.MAZDA_3_2019: (3.650, 1.0, 0.13, 0.3605),
-  # CX-30 (GEN2): the constant term is the torque the curve sends at zero lateral accel. It was +0.023 (a small
-  # left pull); nine Stock-controller drives (11-25..11-30) need about -0.03 at every speed (plant fits per speed
-  # band) and the integrator was holding a rightward correction to make up for it, so it is -0.02 here.
-  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.21504, -0.02),
+  # CX-30 (GEN2): the constant term is the torque the curve sends at zero lateral accel (positive = right in this
+  # space). At +0.023 the Stock controller's integrator held about -0.04 m/s^2 (town) / -0.12 (highway) on straights
+  # over nine drives (11-25..11-30); at -0.02 it held +0.05 / +0.07 on the next two (12-01). 0.0 centres it.
+  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.21504, 0.0),
   CAR.MAZDA_CX_30_2023: (5.5, 0.79999, 0.18244, 0.38763),
   CAR.MAZDA_CX_50: (3.8818, 0.6873, 0.0999, 0.3605),
 }
 
-# The power steering gives less assist at speed, so the CX-30 needs about twice the torque per m/s^2 of cornering
-# above ~54 mph as it does in town (linear term 0.35 vs 0.17 in plant fits of the same nine drives). The curve above
-# is the town curve; above HIGHWAY_TORQUE_CURVE_SPEEDS[1] the Stock steering controller uses this one instead, and
-# blends the two torques linearly in between. In closed-loop replay that took highway tracking rms 0.073 -> 0.062
-# and the 10-s windows swaying > 10 cm from 23.6% to 14.7%, with town driving unchanged.
+# The power steering gives less assist at speed, so the CX-30 needs more torque per m/s^2 of cornering on the
+# highway than in town. The curve above is the town curve; above HIGHWAY_TORQUE_CURVE_SPEEDS[1] the Stock steering
+# controller uses this one instead, and blends the two torques linearly in between. Sized from how much the car
+# actually turned for what was asked in steady curves (actual / requested lateral accel at 56-80 mph):
+#   linear term 0.215 (one curve, 11-25..11-30): 0.91-0.92;  0.34 (12-01): 1.12-1.23;  0.265 interpolates to ~1.0,
+# and matches the in-curve torque per m/s^2 the car used in both sets of drives (0.26-0.27). Town stays at ~1.00.
 HIGHWAY_NON_LINEAR_TORQUE_PARAMS = {
-  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.34, -0.02),
+  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.265, 0.0),
 }
 HIGHWAY_TORQUE_CURVE_SPEEDS = (20.0, 25.0)  # m/s, ~45 -> ~56 mph
 

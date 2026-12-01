@@ -12,19 +12,19 @@ def cx30():
   return ci.torque_from_lateral_accel(), ci.lateral_accel_from_torque(), cp.lateralTuning.torque
 
 
-def test_cx30_curve_holds_a_small_right_bias_at_zero(cx30):
-  # The drives need about -0.03 of torque to hold zero lateral accel; the old +0.023 pulled left.
+def test_cx30_curve_is_centred_at_zero(cx30):
+  # +0.023 left the integrator holding one way on straights, -0.02 the other way; 0.0 centres it.
   to_torque, _, params = cx30
-  assert to_torque(0.0, params) == pytest.approx(-0.02, abs=1e-3)
+  assert to_torque(0.0, params) == pytest.approx(0.0, abs=1e-3)
 
 
 def test_cx30_curve_keeps_its_shape_and_range(cx30):
   to_torque, to_accel, params = cx30
-  # Only the constant moved: the curve is still odd about the constant, and full torque is still reachable both ways.
+  # Only the constant moved: the curve is odd about zero, and full torque is reachable both ways.
   for a in (0.1, 0.5, 1.0, 2.0):
-    assert to_torque(a, params) + to_torque(-a, params) == pytest.approx(2 * -0.02, abs=1e-6)
-  assert to_accel(1.0, params) == pytest.approx(3.090, abs=0.01)
-  assert to_accel(-1.0, params) == pytest.approx(-2.904, abs=0.01)
+    assert to_torque(a, params) + to_torque(-a, params) == pytest.approx(0.0, abs=1e-6)
+  assert to_accel(1.0, params) == pytest.approx(2.996, abs=0.01)
+  assert to_accel(-1.0, params) == pytest.approx(-2.996, abs=0.01)
   for t in (-0.8, -0.2, 0.0, 0.3, 0.9):
     assert to_torque(to_accel(t, params), params) == pytest.approx(t, abs=2e-3)
 
@@ -40,9 +40,9 @@ def test_cx30_speed_curve_blends_town_into_highway(cx30):
     highway = at_speed(a, 25.0, params)
     assert at_speed(a, 35.0, params) == pytest.approx(highway)
     assert at_speed(a, 22.5, params) == pytest.approx((town + highway) / 2)
-  # the highway curve keeps the centre and adds torque in curves: 0.34 vs 0.215 per m/s^2
-  assert at_speed(0.0, 30.0, params) == pytest.approx(-0.02, abs=1e-3)
-  assert at_speed(1.0, 30.0, params) - to_torque(1.0, params) == pytest.approx(0.34 - 0.21504, abs=2e-3)
+  # the highway curve keeps the centre and adds torque in curves: 0.265 vs 0.215 per m/s^2
+  assert at_speed(0.0, 30.0, params) == pytest.approx(0.0, abs=1e-3)
+  assert at_speed(1.0, 30.0, params) - to_torque(1.0, params) == pytest.approx(0.265 - 0.21504, abs=2e-3)
 
 
 @pytest.mark.parametrize('car', (CAR.MAZDA_3_2019, CAR.MAZDA_CX_30_2023, CAR.MAZDA_CX_50, CAR.MAZDA_CX5_2022))
