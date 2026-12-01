@@ -12,10 +12,31 @@ from openpilot.common.params import Params
 
 NON_LINEAR_TORQUE_PARAMS = {
   CAR.MAZDA_3_2019: (3.650, 1.0, 0.13, 0.3605),
-  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.21504, 0.02331),
+  # CX-30 (GEN2): the constant term is the torque the curve sends at zero lateral accel (positive = right in this
+  # space). At +0.023 the Stock controller's integrator held about -0.04 m/s^2 (town) / -0.12 (highway) on straights
+  # over nine drives (11-25..11-30); at -0.02 it held +0.05 / +0.07 on the next two (12-01). 0.0 centres it.
+  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.21504, 0.0),
   CAR.MAZDA_CX_30_2023: (5.5, 0.79999, 0.18244, 0.38763),
   CAR.MAZDA_CX_50: (3.8818, 0.6873, 0.0999, 0.3605),
 }
+
+# The power steering gives less assist at speed, so the CX-30 needs more torque per m/s^2 of cornering on the
+# highway than in town. The curve above is the town curve; above HIGHWAY_TORQUE_CURVE_SPEEDS[1] the Stock steering
+# controller uses this one instead, and blends the two torques linearly in between. Sized from how much the car
+# actually turned for what was asked in steady curves (actual / requested lateral accel at 56-80 mph):
+#   linear term 0.215 (one curve, 11-25..11-30): 0.91-0.92;  0.34 (12-01): 1.12-1.23;  0.265 interpolates to ~1.0,
+# and matches the in-curve torque per m/s^2 the car used in both sets of drives (0.26-0.27). Town stays at ~1.00.
+HIGHWAY_NON_LINEAR_TORQUE_PARAMS = {
+  CAR.MAZDA_CX_30: (6.69417, 0.71168, 0.265, 0.0),
+}
+HIGHWAY_TORQUE_CURVE_SPEEDS = (20.0, 25.0)  # m/s, ~45 -> ~56 mph
+
+
+def _siglin_torque(lateral_acceleration: float, params) -> float:
+  a, b, c, d = params
+  sig_input = a * lateral_acceleration
+  sig = np.sign(sig_input) * (1 / (1 + exp(-fabs(sig_input))) - 0.5)
+  return float((sig * b) + (lateral_acceleration * c) + d)
 
 _CX5_EPS_SWAP_FW = {
   ('engine', 0x7E0): b'PX2H-188K2-E'.ljust(24, b'\x00'),
@@ -43,11 +64,7 @@ class CarInterface(CarInterfaceBase):
       # This has big effect on the stability about 0 (noise when going straight)
       non_linear_torque_params = NON_LINEAR_TORQUE_PARAMS.get(self.CP.carFingerprint)
       assert non_linear_torque_params, "The params are not defined"
-      a, b, c, d = non_linear_torque_params
-      sig_input = a * lateral_acceleration
-      sig = np.sign(sig_input) * (1 / (1 + exp(-fabs(sig_input))) - 0.5)
-      steer_torque = (sig * b) + (lateral_acceleration * c) + d
-      return float(steer_torque)
+      return _siglin_torque(lateral_acceleration, non_linear_torque_params)
 
     lataccel_values = np.arange(-8.0, 8.0, 0.01)
     torque_values = [torque_from_lateral_accel_siglin_func(x) for x in lataccel_values]
@@ -73,6 +90,25 @@ class CarInterface(CarInterfaceBase):
       return lateral_accel_from_torque_siglin
     else:
       return self.lateral_accel_from_torque_linear
+
+  def torque_from_lateral_accel_at_speed(self):
+    """Speed-aware conversion for the Stock torque controller: (lateral_acceleration, v_ego, torque_params) -> torque.
+    None for cars whose curve does not change with speed."""
+    highway = HIGHWAY_NON_LINEAR_TORQUE_PARAMS.get(self.CP.carFingerprint)
+    if highway is None:
+      return None
+    town_torque, lataccel_values = self.get_lataccel_torque_siglin()
+    highway_torque = [_siglin_torque(x, highway) for x in lataccel_values]
+    low, high = HIGHWAY_TORQUE_CURVE_SPEEDS
+
+    def torque_from_lateral_accel_siglin_at_speed(lateral_acceleration: float, v_ego: float,
+                                                  torque_params: structs.CarParams.LateralTorqueTuning):
+      weight = float(np.clip((v_ego - low) / (high - low), 0.0, 1.0))
+      town = np.interp(lateral_acceleration, lataccel_values, town_torque)
+      if weight == 0.0:
+        return float(town)
+      return float((1.0 - weight) * town + weight * np.interp(lateral_acceleration, lataccel_values, highway_torque))
+    return torque_from_lateral_accel_siglin_at_speed
 
 
   @staticmethod

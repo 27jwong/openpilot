@@ -75,6 +75,12 @@ class LatControlTorque(LatControl):
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
     self.lateral_accel_from_torque = CI.lateral_accel_from_torque()
+    # A car whose torque curve changes with speed (Mazda CX-30) hands the Stock controller a speed-aware conversion. The
+    # PID limits stay on the speed-independent curve (FLM's baseline checks compare against it); the speed-aware torque is
+    # clipped to steer_max instead, so saturation is still reported where the car runs out of torque.
+    speed_conversion = getattr(CI, 'torque_from_lateral_accel_at_speed', None)
+    self.torque_from_lateral_accel_at_speed = (speed_conversion() if callable(speed_conversion) and
+                                               self.controller_mode == ControllerMode.STANDARD else None)
     self.pid = PIDController([INTERP_SPEEDS, KP_INTERP], KI, rate=1 / self.dt)
     self.chronos_active = False
     self.ch3_active = False
@@ -246,7 +252,11 @@ class LatControlTorque(LatControl):
           self.pid._k_p == [INTERP_SPEEDS, KP_INTERP] and lateral_accel_deadzone == 0.):
         from openpilot.starpilot.car.volkswagen.torque_response import unwind_low_speed
         output_lataccel = unwind_low_speed(output_lataccel, CS.vEgo, setpoint, future_desired_lateral_accel, self.pid.k_p)
-      output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
+      if self.torque_from_lateral_accel_at_speed is not None:
+        output_torque = float(np.clip(self.torque_from_lateral_accel_at_speed(output_lataccel, CS.vEgo, self.torque_params),
+                                      -self.steer_max, self.steer_max))
+      else:
+        output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
 
       output_torque = apply_turn_assist(self, CS, VM, params, desired_curvature, output_torque)
       output_torque = flm.angle_assist(self.flm_surface, CS, VM, params, desired_curvature, setpoint, desired_lateral_jerk, output_torque)
