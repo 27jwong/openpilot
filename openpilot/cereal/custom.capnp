@@ -225,7 +225,7 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   gmRegenGear @40 :Bool;
   toyotaDashGap @41 :UInt8;  # 0 unavailable, 1 far, 2 medium, 3 close
   toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
-  forceExperimental @43 :Bool;  # unused since 2026-11-27 (Mazda GEN2 crawl-zone experimental hold removed); kept so recorded drives decode
+  forceExperimental @43 :Bool;  # Mazda GEN2: the car is in TJA (traffic jam assist) cruise; was the crawl-zone hold 2026-11-13..27
 
   struct ToyotaCruise {
     version @0 :UInt16;

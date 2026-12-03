@@ -1,8 +1,11 @@
-"""Optional Mazda camera observation and the GEN2 distance-setting personality; never a longitudinal control grant."""
+"""Optional Mazda camera observation, the GEN2 TJA experimental-mode demand and the GEN2 distance-setting
+personality; never a longitudinal control grant."""
 import time
 
 from opendbc.car.mazda.values import CAR, MazdaFlags
 from openpilot.cereal import messaging
+from openpilot.starpilot.conditional_mode.policy import ManualIntent
+from openpilot.starpilot.conditional_mode.preferences import manual_for_drive
 
 MAX_AGE_NS = 150_000_000
 DASHBOARD_CARS = frozenset(CAR)
@@ -19,6 +22,8 @@ def gen2(cp):
 
 
 def compose(cp, parsed, state, message, *, car_state_stamp):
+  if gen2(cp):
+    return write_tja_experimental(parsed, state, message, car_state_stamp=car_state_stamp)
   if not capable(cp):
     return message
   return write_stop_sign(parsed, state, message, car_state_stamp=car_state_stamp)
@@ -29,6 +34,29 @@ def _companion(state, message, car_state_stamp):
     message = messaging.new_message('starpilotCarState', valid=bool(state.canValid), logMonoTime=car_state_stamp)
     message.starpilotCarState.sourceCarStateMonoTime = car_state_stamp
   return message
+
+
+def write_tja_experimental(parsed, state, message, *, car_state_stamp):
+  """GEN2: the car's TJA cruise state (the TJA button, steering-wheel icon on the HUD) demands experimental mode;
+  normal cruise leaves the choice to CEM and the driver's saved manual state. Written every frame, so the flag
+  is in the logs either way."""
+  message = _companion(state, message, car_state_stamp)
+  message.starpilotCarState.forceExperimental = bool(
+    state.canValid and not state.canTimeout and state.cruiseState.available and getattr(parsed, 'tja_mode', 0) != 0)
+  return message
+
+
+def tja_experimental(sm, drive_id, now_ns):
+  """The conditional host's manual override while the car is in TJA, else None so CEM and the driver's own
+  manual state apply. Held, never saved: leaving TJA (or main off) ends it."""
+  try:
+    stamp = int(sm.logMonoTime['starpilotCarState'])
+    forced = sm.valid['starpilotCarState'] and sm['starpilotCarState'].forceExperimental
+  except (KeyError, AttributeError, TypeError, ValueError):
+    return None
+  if not forced or type(drive_id) is not int or not 0 < drive_id <= stamp <= now_ns or now_ns - stamp > MAX_AGE_NS:
+    return None
+  return manual_for_drive(ManualIntent.FORCE_EXPERIMENTAL, drive_id, stamp)
 
 
 # DISTANCE_SETTING (4 closest .. 1 farthest) -> LongitudinalPersonality (0 aggressive, 1 standard, 2 relaxed).

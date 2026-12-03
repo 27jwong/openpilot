@@ -63,6 +63,7 @@ class CarState(CarStateBase):
     self.distance_button = 0
     self.distance_press_reported = False
     self.distance_setting = 0
+    self.tja_mode = 0
     self.op_crawl = False
     self.accel_button = 0
     self.decel_button = 0
@@ -274,6 +275,8 @@ class CarState(CarStateBase):
       ret.cruiseState.enabled = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] >= 2)
       ret.cruiseState.available = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] != 0)
       self.distance_setting = int(cp.vl["CRUZE_STATE"]["DISTANCE_SETTING"])
+      # Traffic jam assist, the cruise state the TJA button selects (steering-wheel icon on the HUD); 0 = normal cruise.
+      self.tja_mode = int(cp.vl["CRUZE_STATE"]["TJA_MODE"])
     else:
       ret.cruiseState.speed = cp_body.vl["CRUZE_STATE"]["CRZ_SPEED"] * unit_conversion
       ret.cruiseState.enabled = (cp_body.vl["CRUZE_STATE"]["CRZ_STATE"] >= 3)
