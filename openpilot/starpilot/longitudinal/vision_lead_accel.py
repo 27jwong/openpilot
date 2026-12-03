@@ -15,7 +15,15 @@ published.
 The filter's accel is used only while a[0] itself says the lead brakes harder than 0.5 m/s^2, and then at most
 4x a[0]. Otherwise a[0] passes through untouched, so the planner's switch between the model's lead path and
 extrapolating (also at 0.5) never changes, and neither does any yes/no use of aLeadK at -0.5 or above. Only how hard
-an already-braking lead is extrapolated changes.
+an already-braking lead is extrapolated changes, and for how long.
+
+How long: the planner fades an extrapolated lead's accel as exp(-aLeadTau * t^2 / 2). radard gives every camera lead
+a fixed 0.3, which halves the braking within 2.1 s and plans for only 1.9 m/s of speed lost per m/s^2 of braking over
+its 10 s, whatever the lead does next. Radar tracks instead start from a short persistence and let it grow, tau falling
+toward 0 with a 0.45 s time constant, for as long as the lead keeps braking past 0.5 m/s^2. A lead measured this way
+gets that radar rule. Route 0000003e 8:01-8:05 (25 mph, lead 45 m ahead slowing from 24 mph to a stop): the model's own
+lead path had the car ahead under 2 mph within 10 s, but the extrapolation planned for it losing 5-8 mph, so the
+plan ramped -0.1 -> -0.8 over 4 s and the driver braked with the gap at 28 m and closing at 4 m/s.
 """
 import math
 from collections import deque
@@ -32,6 +40,8 @@ MAX_MODEL_MULTIPLE = 4.0       # never more than this many times the braking a[0
 MAX_FRAME_GAP_S = 0.12         # a dropped model frame restarts the filter
 JUMP_ABS, JUMP_REL = 4.0, 0.15 # m, fraction: a distance jump this big is another car
 MAX_SPEED_STEP = 2.0           # m/s in one frame against the filter's prediction: another car, not braking
+CAMERA_LEAD_TAU = 0.3          # radard's aLeadTau for every camera lead
+PERSIST_RC = 0.45              # s: radard's radar-track rule, tau decays toward 0 while the lead keeps braking
 
 
 def _steady_gains(q: float, r: float, dt: float, iters: int = 200) -> tuple[float, float]:
@@ -51,10 +61,10 @@ GAINS = _steady_gains(JERK_NOISE, SPEED_NOISE, DT)
 
 
 class _Track:
-  __slots__ = ('mono_s', 'd_rel', 'v', 'a', 'age')
+  __slots__ = ('mono_s', 'd_rel', 'v', 'a', 'age', 'tau')
 
   def __init__(self, mono_s: float, d_rel: float, v: float):
-    self.mono_s, self.d_rel, self.v, self.a, self.age = mono_s, d_rel, v, 0.0, 0
+    self.mono_s, self.d_rel, self.v, self.a, self.age, self.tau = mono_s, d_rel, v, 0.0, 0, CAMERA_LEAD_TAU
 
 
 class VisionLeadAccel:
@@ -70,6 +80,11 @@ class VisionLeadAccel:
   def reset(self, lead: int) -> None:
     """This lead index has no vision lead this frame."""
     self._tracks.pop(lead, None)
+
+  def tau(self, lead: int) -> float:
+    """aLeadTau to publish with this frame's aLeadK for this lead."""
+    track = self._tracks.get(lead)
+    return track.tau if track is not None else CAMERA_LEAD_TAU
 
   def update(self, lead: int, mono_s: float, d_rel: float, v_rel: float, a_model: float) -> float:
     """aLeadK to publish for this lead (0: leadOne, 1: leadTwo) this model frame.
@@ -94,6 +109,11 @@ class VisionLeadAccel:
     track.a += GAINS[1] * innovation
     track.mono_s, track.d_rel = mono_s, d_rel
     track.age += 1
+    # the lead keeps braking: count on it braking longer (radard's radar-track rule); any let-up starts over
+    if a_model < CONFIRM_ACCEL:
+      track.tau += DT / (PERSIST_RC + DT) * (0.0 - track.tau)
+    else:
+      track.tau = CAMERA_LEAD_TAU
     if track.age < WARMUP_FRAMES or a_model >= CONFIRM_ACCEL or track.a >= a_model:
       return a_model
     return max(track.a, MAX_MODEL_MULTIPLE * a_model)

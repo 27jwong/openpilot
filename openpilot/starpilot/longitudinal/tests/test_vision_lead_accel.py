@@ -11,19 +11,20 @@ from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA, RadarD
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.controls.tests.test_adjacent_radar_transport import Captured, MONO, Sources
 from openpilot.starpilot.longitudinal import vision_lead_accel as vla
-from openpilot.starpilot.longitudinal.vision_lead_accel import (CONFIRM_ACCEL, EGO_DELAY_FRAMES, GAINS, MAX_MODEL_MULTIPLE,
-                                                                 VisionLeadAccel)
+from openpilot.starpilot.longitudinal.vision_lead_accel import (CAMERA_LEAD_TAU, CONFIRM_ACCEL, EGO_DELAY_FRAMES, GAINS,
+                                                                 MAX_MODEL_MULTIPLE, PERSIST_RC, VisionLeadAccel)
 
 DT = 0.05
 HALF_SECOND = 10  # frames: a new car is the model alone this long
 
 
 def drive(acc, frames, *, lead_accel=0.0, model_share=0.4, model_floor=None, v_lead0=25., ego_accel=None, d0=30.,
-          noise=0.14, seed=0, lead=0, t0=0., ego_lag_frames=EGO_DELAY_FRAMES):
+          noise=0.14, seed=0, lead=0, t0=0., ego_lag_frames=EGO_DELAY_FRAMES, taus=None):
   """Feed one car for this many frames; returns (published, model a[0]) per frame.
 
   The lead brakes at lead_accel; the model reports model_share of it as a[0] (or model_floor if given) and its closing
-  speed against the car's speed ego_lag_frames earlier, the way the CX-30's models line up with the wheels."""
+  speed against the car's speed ego_lag_frames earlier, the way the CX-30's models line up with the wheels.
+  If taus is a list, each frame's published aLeadTau is appended to it."""
   rng = np.random.default_rng(seed)
   ve = v_lead0
   hist = [ve] * (ego_lag_frames + 1)
@@ -40,6 +41,8 @@ def drive(acc, frames, *, lead_accel=0.0, model_share=0.4, model_floor=None, v_l
     acc.observe_ego(ve)
     out.append(acc.update(lead, t, d, v_lead - hist[0] + rng.normal(0., noise), a0))
     model.append(a0)
+    if taus is not None:
+      taus.append(acc.tau(lead))
   return np.array(out), np.array(model)
 
 
@@ -133,6 +136,54 @@ class TestFilter(unittest.TestCase):
     self.assertEqual(acc.update(0, 2.20, 25., -7., -1.4), -1.4)  # restarted: the model alone for now
 
 
+class TestPersistence(unittest.TestCase):
+  def test_the_constants_are_radards(self):
+    lead_msg = SimpleNamespace(x=[30.], y=[0.], v=[20.], a=[0.])
+    self.assertEqual(CAMERA_LEAD_TAU, radard.get_RadarState_from_vision(lead_msg, 20., 20., 1.)['aLeadTau'])
+    track = radard.Track(0, 20., radard.KalmanParams(DT))
+    self.assertEqual(track.aLeadTau.alpha, DT / (PERSIST_RC + DT))
+
+  def test_a_lead_that_keeps_braking_is_expected_to_keep_braking(self):
+    taus = []
+    drive(VisionLeadAccel(), 60, lead_accel=-3.5, taus=taus)
+    # the first frame starts the car's track at radard's value, then each braking frame decays it like a radar track
+    expected = CAMERA_LEAD_TAU * (1. - DT / (PERSIST_RC + DT)) ** np.arange(60)
+    np.testing.assert_allclose(taus, expected)
+    self.assertLess(taus[20], 0.05)  # a second of braking: held nearly constant over the planner's horizon
+
+  def test_a_steady_or_gently_slowing_lead_keeps_radards_value(self):
+    for a0 in (0.3, 0., -0.3, -0.5):
+      taus = []
+      drive(VisionLeadAccel(), 200, model_floor=a0, seed=3, taus=taus)
+      np.testing.assert_array_equal(taus, CAMERA_LEAD_TAU)
+
+  def test_a_let_up_another_car_or_no_lead_starts_over(self):
+    v_end = 25. - 3.5 * 39 * DT
+    t_end = 39 * DT
+    cases = {
+      'model stops calling it braking': lambda acc: acc.update(0, t_end + DT, 25., v_end - 25., -0.4),
+      'distance jump': lambda acc: acc.update(0, t_end + DT, 60., v_end - 25., -1.4),
+      'no lead': lambda acc: acc.reset(0),
+    }
+    for name, event in cases.items():
+      with self.subTest(name):
+        acc = VisionLeadAccel()
+        drive(acc, 40, lead_accel=-3.5)
+        self.assertLess(acc.tau(0), 0.05)
+        event(acc)
+        self.assertEqual(acc.tau(0), CAMERA_LEAD_TAU)
+    self.assertEqual(VisionLeadAccel().tau(1), CAMERA_LEAD_TAU)  # never seen
+
+  def test_the_planner_extrapolates_the_braking_further(self):
+    # a lead 40 m ahead at 10 m/s braking at 1 m/s^2: radard's 0.3 has it losing 1.9 m/s over the 10 s horizon
+    short = long_mpc.LongitudinalMpc.extrapolate_lead(40., 10., -1., CAMERA_LEAD_TAU)
+    taus = []
+    drive(VisionLeadAccel(), 40, lead_accel=-3.5, taus=taus)
+    held = long_mpc.LongitudinalMpc.extrapolate_lead(40., 10., -1., taus[-1])
+    self.assertAlmostEqual(10. - short[-1, 1], 1.93, places=2)
+    self.assertGreater(10. - held[-1, 1], 9.0)
+
+
 class TestRadardWiring(unittest.TestCase):
   def source(self, stamp=MONO):
     source = Sources(stamp)
@@ -177,7 +228,7 @@ class TestRadardWiring(unittest.TestCase):
     for lead in (radar.radar_state.leadOne, radar.radar_state.leadTwo):
       self.assertLess(lead.aLeadK, -3.0)
       self.assertGreaterEqual(lead.aLeadK, MAX_MODEL_MULTIPLE * -1.4)
-      self.assertAlmostEqual(lead.aLeadTau, 0.3, places=5)
+      self.assertLess(lead.aLeadTau, 0.01)  # two seconds of braking: expected to keep braking
       self.assertAlmostEqual(lead.vLead, 30. - 3.5 * 39 * DT, places=4)
       self.assertFalse(lead.radar)
     # the planner extrapolates this lead either way: the model already put it past the model-path cutoff
@@ -191,6 +242,7 @@ class TestRadardWiring(unittest.TestCase):
     source = self.source()
     self.run_frames(radar, source, 40, -1.0, model_share=0.3)  # the model says -0.3: not braking enough to act on
     self.assertAlmostEqual(radar.radar_state.leadOne.aLeadK, -0.3, places=5)
+    self.assertAlmostEqual(radar.radar_state.leadOne.aLeadTau, CAMERA_LEAD_TAU, places=5)
     model = source['modelV2']
     self.assertIsNotNone(long_mpc.build_model_lead_trajectory(model.leadsV3[0], radar.radar_state.leadOne, 30., 30.))
 
