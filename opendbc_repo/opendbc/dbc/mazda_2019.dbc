@@ -557,8 +557,7 @@ BO_ 1098 CRUZE_STATE: 8 XXX
  SG_ CRZ_SPEED : 31|8@0+ (1,0) [0|255] "" XXX
  SG_ DISTANCE_SETTING : 39|3@0+ (1,0) [0|4] "" XXX
  SG_ NEW_SIGNAL_5 : 42|1@0+ (1,0) [0|1] "" XXX
- SG_ STOCK_LKAS_MODE : 44|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_4 : 45|1@0+ (1,0) [0|1] "" XXX
+ SG_ TJA_MODE : 45|2@0+ (1,0) [0|3] "" XXX
 
 BO_ 1103 NEW_MSG_42: 8 XXX
  SG_ NEW_SIGNAL_1 : 12|12@0+ (1,0) [0|4095] "" XXX
@@ -630,6 +629,9 @@ CM_ SG_ 159 AEB_ACTIVE "Set while automatic emergency braking holds the car at a
 CM_ SG_ 157 DISTANCE_LESS "Distance button, closer. A press (~0.1 s) steps CRUZE_STATE DISTANCE_SETTING toward 4 (closest) about 0.25 s after it starts; at 4 it stays at 4. Set before 57 of 57 closer steps in the CX-30 logs (route 00000002--2702c05563 segment 22)";
 CM_ SG_ 157 DISTANCE_MORE "Distance button, farther. Steps DISTANCE_SETTING toward 1 (farthest); at 1 it stays at 1. Set before 51 of 51 farther steps in the CX-30 logs (route 00000002--2702c05563 segment 21)";
 CM_ SG_ 1098 DISTANCE_SETTING "MRCC following distance: 4 closest .. 1 farthest, 0 with main off. The driver confirmed the direction on the car (2026-11-25)";
+CM_ SG_ 157 MODE_LKAS "Traffic jam assist (TJA) button; steps CRUZE_STATE TJA_MODE";
+CM_ SG_ 157 MODE_ACC "Cruise main button; with TJA on and cruise engaged it returns TJA_MODE to 0 and cruise stays engaged";
+CM_ SG_ 1098 TJA_MODE "Traffic jam assist (the steering-wheel icon on the HUD), toggled by CRZ_BTNS MODE_LKAS; 0 normal cruise. A TJA press with cruise engaged went 0 -> 1 about 0.5 s after the press and 1 -> 2 a second later; a MODE_ACC press went 2 -> 0 with cruise still engaged (route 00000396--5e2d5f46b7 segment 26, 2023, the only TJA press in the CX-30 logs)";
 VAL_ 31 GEAR 13 "P" 12 "R" 11 "N" 1 "D" 2 "D" 3 "D" 4 "D" 5 "D" 6 "D";
 VAL_ 133 LKAS_REQUEST -430 "DISABLED";
 VAL_ 537 GEAR 0 "P" 1 "D" 2 "R";

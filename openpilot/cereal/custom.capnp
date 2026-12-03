@@ -223,7 +223,7 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo;
   toyotaCruise @38 :ToyotaCruise;
   gmRegenGear @40 :Bool;
-  forceExperimental @41 :Bool;  # unused since 2026-11-27 (Mazda GEN2 crawl-zone experimental hold removed); kept so recorded drives decode
+  forceExperimental @41 :Bool;  # Mazda GEN2: the car is in TJA (traffic jam assist) cruise; was the crawl-zone hold 2026-11-13..27
 
   struct ToyotaCruise {
     version @0 :UInt16;
