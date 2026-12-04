@@ -33,6 +33,14 @@ Close behind, though, the model's path is too hopeful: it has a hard-braking lea
 at least as long as the radar-track rule says. Replay of every op-long stretch of 11 drives (2d-41) against the fixed
 0.3 / the radar rule everywhere / this: <2.5 s to impact 11 / 5 / 5, closest gap 2.0 / 3.1 / 3.1 m, hard braking
 62 / 72 / 61 s, hard braking with the lead still >1.5 s ahead 75 / 100 / 78 s.
+
+The path also lags a sudden hard stop by about a second, and the fit may fade braking faster than radard's own 0.3
+(up to 1.5). Route 00000043 8:47 (37 mph, 27 m back): the lead went 37 -> 14 mph in 2 s while the path still had it
+at 30-35 mph, so the fit gave 1.5 and the plan read -0.4..-0.6 until the driver braked. So inside the standstill gap
+plus 1.5 s, the fit never fades braking faster than radard's 0.3; farther back (route 00000041 13:36, 1.8 s) it is
+left alone. Replay of 13 drives (2d-43), the 1 s rule / this: plan at 8:47.5 -0.64 / -1.04 m/s^2, closest gap at
+00000033 34:39 6.8 / 9.0 m, hard braking with the lead still >1.5 s ahead 84 / 90 s (of it for leads that only
+slowed briefly 13.6 / 14.7 s).
 """
 import math
 from collections import deque
@@ -56,6 +64,7 @@ MAX_LEAD_TAU = 1.5             # radard's _LEAD_ACCEL_TAU: the fastest fade it g
 PERSIST_RC = 0.45              # s: radard's radar-track rule, tau falls toward 0 while a lead keeps braking
 NEAR_STOP_DISTANCE = 6.0       # m: long_mpc STOP_DISTANCE, the gap it keeps at a standstill
 NEAR_HEADWAY = 1.0             # s: a lead inside NEAR_STOP_DISTANCE + this much time brakes at least as long as that rule says
+CAP_HEADWAY = 1.5              # s: inside NEAR_STOP_DISTANCE + this much time, braking never fades faster than radard's 0.3
 
 
 def _steady_gains(q: float, r: float, dt: float, iters: int = 200) -> tuple[float, float]:
@@ -140,6 +149,9 @@ class VisionLeadAccel:
     v_ego = self._v_ego[-1] if self._v_ego else math.nan
     if not d_rel >= NEAR_STOP_DISTANCE + NEAR_HEADWAY * v_ego:
       tau = min(tau, persist)
+    # and the path lags a sudden hard stop: not far back, never fade the braking faster than radard does
+    elif not d_rel >= NEAR_STOP_DISTANCE + CAP_HEADWAY * v_ego:
+      tau = min(tau, CAMERA_LEAD_TAU)
     self._taus[lead] = tau
     return a_lead
 
