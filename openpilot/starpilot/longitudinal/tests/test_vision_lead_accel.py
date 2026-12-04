@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA, RadarD
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.controls.tests.test_adjacent_radar_transport import Captured, MONO, Sources
 from openpilot.starpilot.longitudinal import vision_lead_accel as vla
-from openpilot.starpilot.longitudinal.vision_lead_accel import (CAMERA_LEAD_TAU, CONFIRM_ACCEL, EGO_DELAY_FRAMES, GAINS,
+from openpilot.starpilot.longitudinal.vision_lead_accel import (CAMERA_LEAD_TAU, CAP_HEADWAY, CONFIRM_ACCEL, EGO_DELAY_FRAMES, GAINS,
                                                                  MAX_LEAD_TAU, MAX_MODEL_MULTIPLE, NEAR_HEADWAY, NEAR_STOP_DISTANCE,
                                                                  PERSIST_RC, PLAN_T, VisionLeadAccel, braking_tau)
 
@@ -205,15 +205,31 @@ class TestBrakingDuration(unittest.TestCase):
     drive(VisionLeadAccel(), 40, lead_accel=-3.5, d0=15., taus=taus, model_v=path(25., 25.))
     self.assertLess(taus[2], persist[2])
 
-  def test_the_near_line_is_the_standstill_gap_plus_a_second(self):
+  def test_the_near_lines_are_the_standstill_gap_plus_one_and_one_and_a_half_seconds(self):
     held = CAMERA_LEAD_TAU * (1. - DT / (PERSIST_RC + DT)) ** 2  # the radar rule after two more braking frames
+    self.assertLess(NEAR_HEADWAY, CAP_HEADWAY)
     for v in (25., 10., 3.):
-      for headway, expected in ((NEAR_HEADWAY - 0.1, held), (NEAR_HEADWAY + 0.1, MAX_LEAD_TAU)):
+      for headway, expected in ((NEAR_HEADWAY - 0.1, held), (NEAR_HEADWAY + 0.1, CAMERA_LEAD_TAU),
+                                (CAP_HEADWAY - 0.1, CAMERA_LEAD_TAU), (CAP_HEADWAY + 0.1, MAX_LEAD_TAU)):
         with self.subTest(v=v, headway=headway):
           taus = []
           drive(VisionLeadAccel(), 3, lead_accel=-3.5, d0=NEAR_STOP_DISTANCE + headway * v, v_lead0=v, noise=0., taus=taus,
                 model_v=path(v, 0.))
           self.assertAlmostEqual(taus[-1], expected)
+
+  def test_route_00000043_8_47(self):
+    # 37 mph, 27.5 m back (6 m + 1.3 s): the lead braked at -2.2 while the model's path still had it at 34-36 mph
+    mph = 0.44704
+    v0 = 37. * mph
+    model_v = [34. * mph, 35. * mph, 35. * mph, 36. * mph, 36. * mph, 36. * mph]
+    self.assertEqual(braking_tau(-2.2, model_v), MAX_LEAD_TAU)  # the fit alone fades it within a second or two
+    taus = []
+    drive(VisionLeadAccel(), 20, lead_accel=-2.2, d0=27.5, v_lead0=v0, taus=taus, model_v=model_v)
+    np.testing.assert_array_equal(taus, CAMERA_LEAD_TAU)       # never faster than radard's own fade
+    # 41 m back (6 m + 2.1 s) the fit is left alone
+    taus = []
+    drive(VisionLeadAccel(), 20, lead_accel=-2.2, d0=41., v_lead0=v0, taus=taus, model_v=model_v)
+    self.assertEqual(taus[-1], MAX_LEAD_TAU)
 
   def test_a_steady_or_gently_slowing_lead_keeps_radards_value(self):
     for a0 in (0.3, 0., -0.3, -0.5):
