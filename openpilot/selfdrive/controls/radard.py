@@ -409,8 +409,8 @@ class RadarD:
 
   def _vision_lead_braking(self, index: int, sm: messaging.SubMaster, lead_dict: dict[str, Any], lead,
                            model_v_ego: float) -> dict[str, Any]:
-    """A vision lead's aLeadK (and how long it keeps braking, aLeadTau) from its own speed track once the model says
-    it brakes (radar leads untouched)."""
+    """A vision lead's aLeadK from its own speed track once the model says it brakes, and an aLeadTau that makes its
+    extrapolation lose what the model's own path of that lead loses (radar leads untouched)."""
     assert self.vision_lead_accel is not None
     now = self._lead_now(lead)
     if not lead_dict.get('present', False) or lead_dict.get('radar', True) or now is None:
@@ -419,7 +419,7 @@ class RadarD:
     _, d_rel, v_lead, a_lead, _ = now
     # the raw closing speed: the learner's correction fades in and out with braking, which would read as accel
     lead_dict['aLeadK'] = float(self.vision_lead_accel.update(index, sm.logMonoTime['modelV2'] * 1e-9, d_rel,
-                                                              v_lead - model_v_ego, a_lead))
+                                                              v_lead - model_v_ego, a_lead, list(lead.v)))
     lead_dict['aLeadTau'] = float(self.vision_lead_accel.tau(index))
     return lead_dict
 
