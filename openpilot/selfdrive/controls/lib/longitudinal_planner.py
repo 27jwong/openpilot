@@ -44,6 +44,7 @@ from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_targ
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
+from openpilot.starpilot.longitudinal.gen2_takeoff import gen2_takeoff, no_lead_ramp as gen2_no_lead_ramp
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
@@ -228,6 +229,8 @@ class LongitudinalPlanner:
     self.plan_drive_id = drive_id
     model_y_no_lead_takeoff = (faster_lead_takeoff and self.CP.carFingerprint == 'TESLA_MODEL_Y' and
                                not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)))
+    gen2_no_lead_takeoff = (faster_lead_takeoff and gen2_takeoff(self.CP) and
+                            not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)))
     model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and (
       sm['carState'].leftBlinker or sm['carState'].rightBlinker)
     faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff)
@@ -748,6 +751,9 @@ class LongitudinalPlanner:
     if model_y_no_lead_takeoff and not reset_state and not self.output_should_stop and abs(v_ego) <= MIN_ALLOW_THROTTLE_SPEED:
       # Cruise can be preloaded while CEM holds the brakes. Ramp from the published target when it releases.
       output_a_target = min(output_a_target, max(0., a_prev) + J_CRUISE_VALS[0] * self.dt)
+    if gen2_no_lead_takeoff and not reset_state and not self.output_should_stop:
+      # CX-30 (Mazda GEN2): the same ramp, held to 5 m/s; the lag and the routes are in gen2_takeoff.py
+      output_a_target = gen2_no_lead_ramp(output_a_target, a_prev, v_ego, self.dt)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, 0. if downhill_error is not None else accel_ceiling)
 
     self.extra_boost_mps2 = 0.
