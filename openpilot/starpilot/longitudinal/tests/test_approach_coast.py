@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from opendbc.car.mazda.gen2_longitudinal import friction_brake_onset
+from opendbc.car.mazda.gen2_longitudinal import FRICTION_BRAKE_GRADE_TAU, friction_brake_onset
 from opendbc.car.mazda.values import MazdaSafetyFlags
 from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, CLOSING_DONE, ENGAGE_CLOSING, ENGAGE_MARGIN_TIME,
                                                              ApproachCoast, ApproachLead, GapRate, coast_accel, lead_from, mpc_gap,
@@ -39,11 +39,38 @@ def lift(ac, v, v_lead, d=None, prev=0.0):
   raise AssertionError('never lifted')
 
 
-def test_brake_onset_matches_the_route_29_fit():
-  for speed, onset in ((8.0, -0.15), (15.0, -0.26), (25.0, -0.40), (33.0, -0.51)):
+def test_brake_onset_matches_the_28_drive_fit():
+  for speed, onset in ((8.0, -0.11), (15.0, -0.19), (25.0, -0.30), (33.0, -0.39)):
     assert friction_brake_onset(speed, 0.0) == pytest.approx(onset, abs=0.01)
   # uphill gives more room before the brakes, downhill less
   assert friction_brake_onset(25.0, 0.03) < friction_brake_onset(25.0, 0.0) < friction_brake_onset(25.0, -0.03)
+  # a steady grade is the lagged grade too
+  g = 9.81 * math.sin(0.03)
+  assert friction_brake_onset(25.0, 0.03, g) == pytest.approx(friction_brake_onset(25.0, 0.03))
+
+
+def test_brake_onset_follows_the_accs_lagged_grade():
+  # over a crest the ACC still judges the climb for a few seconds: the road is flat, but the brakes come later
+  climb = 9.81 * math.sin(0.04)
+  assert friction_brake_onset(25.0, 0.0, climb) < friction_brake_onset(25.0, 0.0) - 0.3
+  # and into a dip it still judges the descent: they come sooner
+  assert friction_brake_onset(25.0, 0.0, -climb) > friction_brake_onset(25.0, 0.0) + 0.3
+
+
+def test_coasting_tracks_the_lagged_grade_across_blocks():
+  ac = ApproachCoast(DT)
+  for _ in range(400):
+    step(ac, [], 25.0, 0.0, pitch=0.04)  # a long climb
+  assert ac.grade == pytest.approx(9.81 * math.sin(0.04), rel=1e-3)
+  step(ac, [], 25.0, 0.0, pitch=0.0, blocked=True)  # the driver's foot doesn't reset the car's estimate
+  tau_frames = int(round(FRICTION_BRAKE_GRADE_TAU / DT))
+  for _ in range(tau_frames - 1):
+    step(ac, [], 25.0, 0.0, pitch=0.0)
+  assert ac.grade == pytest.approx(9.81 * math.sin(0.04) * math.exp(-1.0), rel=0.03)  # one time constant over the crest
+  # a lift right after the crest coasts on the grade the car still judges: it asks for more than flat-road coasting
+  out = settle(ac, [ApproachLead(150.0, 15.0)], 25.0, n=20)
+  assert ac.lifted and out == pytest.approx(coast_accel(25.0, 0.0, ac.grade), abs=0.01)
+  assert out < coast_accel(25.0, 0.0) - 0.1
 
 
 def test_owner_is_mazda_gen2_long_only():
@@ -89,7 +116,8 @@ def test_route_00000034_26_40_slow_highway_close_is_left_to_the_mpc():
   # following distance, 31 m). The MPC-gap ceiling would only lift ~5 m outside the MPC's distance at this
   # closing, which is where steady following lives, so since route 00000038 a lift has to start
   # ENGAGE_MARGIN_TIME further out and this slow close is the MPC's again (as before 11-30).
-  v, v_lead, follow, coast = 32.8, 29.95, 0.85, -coast_accel(32.8, 0.0)
+  v, v_lead, follow = 32.8, 29.95, 0.85
+  coast = 0.511 - COAST_MARGIN  # the first version's coasting decel here (the route 00000029 brake onset)
   first_version = v_lead + math.sqrt(2 * COAST_SHARE * coast * (75.0 - (follow * v_lead + STOP)))
   assert first_version > v
   ac = ApproachCoast(DT)
@@ -206,7 +234,7 @@ def test_a_lead_that_blinks_out_hands_the_throttle_back_at_cruise_jerk():
   # slowing below MIN_SPEED releases the same way
   ac = ApproachCoast(DT)
   coast = settle(ac, [ApproachLead(60.0, 5.0)], 9.0, prev=0.0)
-  assert ac.lifted and coast < 0.0
+  assert ac.lifted and coast <= 0.0  # no throttle; at 9 m/s the ACC brakes from about -0.12, so that's all coasting is
   assert step(ac, [ApproachLead(60.0, 5.0)], 7.9, coast) > coast
 
 
