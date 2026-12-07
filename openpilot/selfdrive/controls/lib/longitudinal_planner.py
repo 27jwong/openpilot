@@ -31,6 +31,7 @@ from openpilot.starpilot.navigation.slowdown import DEFAULT_SLOWDOWN_PERCENT
 from openpilot.starpilot.car.tesla.preap_adaptive import startup_owner as preap_adaptive_owner
 from openpilot.starpilot.longitudinal.vehicle_policy import forecast_should_stop, planner_cost_owner, far_follow_owner
 from openpilot.starpilot.longitudinal.approach_coast import lead_from as approach_lead_from, owner_for as approach_coast_owner
+from openpilot.starpilot.longitudinal.gap_breathing import owner_for as gap_breathing_owner
 from openpilot.starpilot.longitudinal.cruise_ceiling import CruiseCeiling, CurveCeiling, select_cruise_ceiling, select_curve_ceiling
 from openpilot.starpilot.longitudinal.profile_runtime import (AppliedProfile, ProfileSmoother, ProfileTuning, SelectedProfileTuning,
                                                              TRAFFIC_CRUISE_BRAKE_MAGNITUDE)
@@ -206,6 +207,7 @@ class LongitudinalPlanner:
     self.button_cruise = highlander_cruise_owner(CP, dt)
     self.vehicle_far_follow = far_follow_owner(CP, dt)
     self.approach_coast = approach_coast_owner(CP, dt)
+    self.gap_breathing = gap_breathing_owner(CP, dt)
     self.vision_stop_buffer = vision_stop_owner(CP)
     self.ford_stop_approach = ford_stop_owner(CP, STOP_DISTANCE - .5) or vw_stop_owner(CP, STOP_DISTANCE - .5)
     self.preap_adaptive = preap_adaptive_owner(CP)
@@ -369,7 +371,14 @@ class LongitudinalPlanner:
         follow_seconds=selected_follow, active=profile_eligible and not reset_state)
       if preap_acceleration_cap is not None:
         acceleration_cap = preap_acceleration_cap
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality,
+    mpc_radar_state = sm['radarState']
+    if self.gap_breathing is not None:
+      # the MPC plans with a smoothed lead speed while the lead is no threat, so the gap absorbs the lead's
+      # speed swings instead of the pedals (Mazda GEN2, gap_breathing.py)
+      mpc_radar_state = self.gap_breathing.radar_state(
+        sm['radarState'], float(v_ego), float(selected_follow), STOP_DISTANCE,
+        blocked=bool(reset_state or traffic_mode is not False or sm['carState'].standstill or sm['controlsState'].forceDecel))
+    self.mpc.update(mpc_radar_state, personality=sm['selfdriveState'].personality,
                     follow_seconds=follow if follow is not None else
                     (self.last_profile.follow_seconds if self.last_profile is not None else None),
                     acceleration_max=acceleration_cap, faster_takeoffs=faster_takeoffs,
