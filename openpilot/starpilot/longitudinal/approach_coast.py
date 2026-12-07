@@ -38,6 +38,14 @@ still ENGAGE_MARGIN_TIME beyond the MPC's distance and being closed on; followin
 9 drives plus 38): it owns ~0% of following, 1-6 s accel churn 0.127 -> 0.094 (no lift rule: 0.094),
 approach braking effort 94 -> 106 (no lift rule 187, the version before 158). Given back: slow highway
 closes (34 26:40, 2.85 m/s) are the MPC's again, and time under 0.8 s headway 16 -> 38 s/h (no rule: 39).
+
+The coasting decel is friction_brake_onset's, refit 12-06 on 28 drives with the ACC's own lagged grade (see
+gen2_longitudinal). The route 00000029 fit put the brake point 0.1-0.18 m/s^2 too low at highway speed, so a
+lift often still tapped the brakes, and right over a crest the car judges the climb for a few more seconds.
+Replay (16 drives, routes 2b-45, 328 min; gap breathing on), judged by the refit brake point: brake taps on
+approaches from past 70 m 133 -> 98, all brake applications 15.9 -> 15.1 per 10 km, throttle followed by brake
+239 -> 226; 0.36 m more road given up per km. Judged by a brake point without the lag: 118 -> 111. The slope
+ahead (even the logged one), gear, RPM and wind didn't help.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -45,7 +53,7 @@ import math
 
 import numpy as np
 
-from opendbc.car.mazda.gen2_longitudinal import friction_brake_onset
+from opendbc.car.mazda.gen2_longitudinal import FRICTION_BRAKE_GRADE_TAU, friction_brake_onset
 from opendbc.car.mazda.values import MazdaSafetyFlags
 
 COAST_MARGIN = 0.12  # m/s^2 above the brake onset, the feedback's lead on the target in a decel ramp
@@ -82,8 +90,8 @@ def lead_from(radar_lead) -> ApproachLead | None:
   return ApproachLead(d_rel, v_lead)
 
 
-def coast_accel(v_ego: float, pitch: float) -> float:
-  return min(friction_brake_onset(v_ego, pitch) + COAST_MARGIN, 0.0)
+def coast_accel(v_ego: float, pitch: float, lagged_grade: float | None = None) -> float:
+  return min(friction_brake_onset(v_ego, pitch, lagged_grade) + COAST_MARGIN, 0.0)
 
 
 def mpc_gap(v_ego: float, v_lead: float, follow_s: float, stop_distance: float) -> float:
@@ -145,6 +153,7 @@ class ApproachCoast:
   def __init__(self, dt: float):
     self.dt = dt
     self.gap_rate = GapRate(dt)
+    self.grade: float | None = None  # the ACC's own lagged view of g*sin(pitch), which decides when it brakes
     self.reset()
 
   def reset(self) -> None:
@@ -168,6 +177,11 @@ class ApproachCoast:
     MIN_SPEED hands the throttle back at cruise's jerk limit instead, so a vision lead that blinks out
     for a frame doesn't step the target up.
     """
+    if math.isfinite(pitch):
+      # like the car's, this estimate runs through blocks and resets
+      grade = 9.81 * math.sin(pitch)
+      k = self.dt / (FRICTION_BRAKE_GRADE_TAU + self.dt)
+      self.grade = grade if self.grade is None else self.grade + k * (grade - self.grade)
     if blocked or not all(math.isfinite(x) for x in (v_ego, pitch, follow_s, stop_distance, accel_max, previous_target)):
       self.reset()
       return None
@@ -187,7 +201,7 @@ class ApproachCoast:
         margin = leads[0].d_rel - mpc_gap(v_ego, max(v_lead, 0.0), follow_s, stop_distance)
         approaching = closing >= ENGAGE_CLOSING and margin >= max(ENGAGE_MARGIN_MIN, ENGAGE_MARGIN_TIME * v_ego)
       if approaching:
-        coast = coast_accel(v_ego, pitch)
+        coast = coast_accel(v_ego, pitch, self.grade)
         error = speed_ceiling(ApproachLead(leads[0].d_rel, v_lead), follow_s, stop_distance, -coast) - v_ego
         target = float(np.clip(error / RESPONSE_TIME if error > 0.0 else error, coast, max(accel_max, coast)))
         if error < 0.0:
