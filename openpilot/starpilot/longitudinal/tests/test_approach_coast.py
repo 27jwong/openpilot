@@ -6,7 +6,7 @@ import pytest
 from opendbc.car.mazda.gen2_longitudinal import FRICTION_BRAKE_GRADE_TAU, friction_brake_onset
 from opendbc.car.mazda.values import MazdaSafetyFlags
 from openpilot.starpilot.longitudinal.approach_coast import (COAST_MARGIN, COAST_SHARE, CLOSING_DONE, ENGAGE_CLOSING, ENGAGE_MARGIN_TIME,
-                                                             ApproachCoast, ApproachLead, GapRate, coast_accel, lead_from, mpc_gap,
+                                                             LIFT_GAIN, ApproachCoast, ApproachLead, GapRate, coast_accel, lead_from, mpc_gap,
                                                              owner_for, speed_ceiling)
 
 DT = 0.05
@@ -176,6 +176,28 @@ def test_once_lifted_no_throttle_until_the_closing_ends():
       break
     out = outs[-1]
   assert not ac.lifted and outs[-1] is None and max(o for o in outs if o is not None) > 1.5
+
+
+def test_route_00000046_16_01_a_little_over_the_ceiling_asks_for_a_little_coasting():
+  # 70 mph behind a lead 6-7 mph slower near the end of the approach: with 1 m/s^2 per m/s over the ceiling, the
+  # camera's +-1 m/s lead-speed wander pinned the target at the coast floor or at zero every few seconds
+  v, v_lead = 30.0, 27.0
+  coast = coast_accel(v, 0.0)
+
+  def gap_for(ceiling):
+    lo, hi = mpc_gap(v_lead, v_lead, FOLLOW, STOP), 400.0
+    for _ in range(60):
+      mid = 0.5 * (lo + hi)
+      lo, hi = (mid, hi) if speed_ceiling(ApproachLead(mid, v_lead), FOLLOW, STOP, -coast) < ceiling else (lo, mid)
+    return hi
+
+  for over in (0.5, 2.0):
+    ac = ApproachCoast(DT)
+    out, _ = lift(ac, v, v_lead)
+    out = settle(ac, [ApproachLead(gap_for(v - over), v_lead)], v, prev=out)
+    assert ac.lifted
+    assert out == pytest.approx(max(-LIFT_GAIN * over, coast), abs=0.005)
+  assert -LIFT_GAIN * 0.5 > coast + 0.1  # half a m/s over is well short of the coast floor; 2 m/s over is at it
 
 
 def test_route_0000002a_18_19_lifts_off_instead_of_gassing_toward_the_slowing_lead():
