@@ -46,6 +46,17 @@ Replay (16 drives, routes 2b-45, 328 min; gap breathing on), judged by the refit
 approaches from past 70 m 133 -> 98, all brake applications 15.9 -> 15.1 per 10 km, throttle followed by brake
 239 -> 226; 0.36 m more road given up per km. Judged by a brake point without the lag: 118 -> 111. The slope
 ahead (even the logged one), gear, RPM and wind didn't help.
+
+Near the end of an approach it still flipped between full coasting and holding speed every few seconds
+(route 00000046, 16:01-16:18 at 70 mph): over the ceiling the speed error went straight to accel, 1 m/s to
+1 m/s^2, so the camera's +-1 m/s lead-speed wander pinned the target at the coast floor or at zero. It now
+asks LIFT_GAIN per m/s over the ceiling. Replay (18 drives, routes 2b-47, 352 min, 134 approaches): closing to
+the follow distance 4% faster, throttle/coast alternations 128 -> 116, 6% less time creeping, brake
+applications 167 -> 167 (effort +1%). It leaves less room when a lead stops hard: route 3f 4:16 (31 -> 9 mph
+in 4 s) ends 6.4 m behind instead of 9.3 m, in a replay without the camera braking-lead filter. Lifting later,
+a time margin instead of COAST_SHARE, throttle while held, a smoothed ceiling and planning on the lead's own
+slowdown all only traded closing time for braking: 92% of the braking left on approaches follows the lead
+slowing, and the slack this rule keeps while closing is what absorbs it.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -60,6 +71,7 @@ COAST_MARGIN = 0.12  # m/s^2 above the brake onset, the feedback's lead on the t
 COAST_SHARE = 0.3
 COMFORT_BRAKE = 2.5  # long_mpc.COMFORT_BRAKE (importing long_mpc pulls in acados)
 RESPONSE_TIME = 2.0  # s, base's CRUISE_ACCEL_RESPONSE_TIME
+LIFT_GAIN = 0.2  # m/s^2 of coasting asked per m/s over the ceiling
 MIN_SPEED = 8.0  # m/s, stop-and-go stays base's
 MIN_MODEL_PROB = 0.5
 MIN_COAST_DECEL = 0.05  # m/s^2, so a steep downhill still leaves a ceiling
@@ -203,7 +215,7 @@ class ApproachCoast:
       if approaching:
         coast = coast_accel(v_ego, pitch, self.grade)
         error = speed_ceiling(ApproachLead(leads[0].d_rel, v_lead), follow_s, stop_distance, -coast) - v_ego
-        target = float(np.clip(error / RESPONSE_TIME if error > 0.0 else error, coast, max(accel_max, coast)))
+        target = float(np.clip(error / RESPONSE_TIME if error > 0.0 else LIFT_GAIN * error, coast, max(accel_max, coast)))
         if error < 0.0:
           self.lifted = True
         if self.lifted:
