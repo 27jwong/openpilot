@@ -8,6 +8,7 @@ from opendbc.car import structs
 from opendbc.car.honda.values import CAR as HONDA_CAR, HondaFlags
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from opendbc.car.lateral import FRICTION_THRESHOLD, get_friction
+from opendbc.car.mazda.values import CAR as MAZDA_CAR
 from opendbc.car.toyota import legacy_advert_filter
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY, CV
@@ -41,6 +42,29 @@ JERK_LOOKAHEAD_SECONDS = 0.19
 JERK_GAIN = 0.3
 LAT_ACCEL_REQUEST_BUFFER_SECONDS = 1.0
 VERSION = 1
+
+# Mazda CX-30 (Stock controller only). The steering sticks near centre and breaks free in jumps of ~2 deg, so in an
+# S-bend the wheel often lands on the new side before the delayed setpoint gets there. Measuring the error from the
+# delayed setpoint then pulls the torque back across the sticky zone, the wheel sticks again, and it falls behind on
+# turn-in (route 4a 20:48: 1.25 s stuck, 0.5 m/s^2 behind). Instead, anything between the delayed setpoint and where the
+# plan wants the car now counts as on target; outside that band the error is measured from the nearer edge.
+# The band only opens once the two targets are more than EARLY_ARRIVAL_GAP_DEADZONE apart: the gap is never exactly zero,
+# and without it the rule nudged the error on ~40% of straights and steady curves (4 drives); with it, none. The band is
+# capped so an overshoot past the plan still gets most of today's correction (gap < 0.4 for 81% of early arrivals).
+EARLY_ARRIVAL_GAP_DEADZONE = 0.1  # m/s^2
+EARLY_ARRIVAL_BAND_MAX = 0.4  # m/s^2
+
+
+def early_arrival_error(setpoint: float, plan: float, measurement: float) -> float:
+  gap = plan - setpoint
+  width = float(np.clip(abs(gap) - EARLY_ARRIVAL_GAP_DEADZONE, 0.0, EARLY_ARRIVAL_BAND_MAX))
+  edge = setpoint + math.copysign(width, gap)
+  low, high = min(setpoint, edge), max(setpoint, edge)
+  if measurement < low:
+    return low - measurement
+  if measurement > high:
+    return high - measurement
+  return 0.0
 
 
 class LatControlTorque(LatControl):
@@ -76,6 +100,7 @@ class LatControlTorque(LatControl):
     speed_conversion = getattr(CI, 'torque_from_lateral_accel_at_speed', None)
     self.torque_from_lateral_accel_at_speed = (speed_conversion() if callable(speed_conversion) and
                                                self.controller_mode == ControllerMode.STANDARD else None)
+    self.early_arrival_band = CP.carFingerprint == MAZDA_CAR.MAZDA_CX_30 and self.controller_mode == ControllerMode.STANDARD
     self.pid = PIDController([INTERP_SPEEDS, KP_INTERP], KI, rate=1 / self.dt)
     self.chronos_active = False
     self.chronos_response = None
@@ -172,7 +197,10 @@ class LatControlTorque(LatControl):
     delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, self.lat_accel_request_buffer_len))
     expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
     setpoint = expected_lateral_accel
-    error = setpoint - measurement
+    if self.early_arrival_band:
+      error = early_arrival_error(setpoint, future_desired_lateral_accel, measurement)
+    else:
+      error = setpoint - measurement
 
     lookahead_idx = int(np.clip(-delay_frames + self.lookahead_frames, -self.lat_accel_request_buffer_len + 1, -2))
     raw_lateral_jerk = (self.lat_accel_request_buffer[lookahead_idx + 1] - self.lat_accel_request_buffer[lookahead_idx - 1]) / (2 * self.dt)
