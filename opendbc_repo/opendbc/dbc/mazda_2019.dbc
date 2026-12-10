@@ -551,6 +551,7 @@ BO_ 1087 BRAKE_PEDAL_SLOW: 8 XXX
 BO_ 1098 CRUZE_STATE: 8 XXX
  SG_ NEW_SIGNAL_7 : 1|1@0+ (1,0) [0|1] "" XXX
  SG_ CRZ_STATE : 6|3@0+ (1,0) [0|15] "" XXX
+ SG_ FORWARD_COLLISION_WARNING : 11|1@0+ (1,0) [0|1] "" XXX
  SG_ NEW_SIGNAL_1 : 13|1@0+ (1,0) [0|1] "" XXX
  SG_ NEW_SIGNAL_2 : 18|1@0+ (1,0) [0|1] "" XXX
  SG_ CRZ_SPEED : 31|8@0+ (1,0) [0|255] "" XXX
@@ -624,6 +625,7 @@ BO_ 1868 TI_FEEDBACK3: 8 XXX
  SG_ OUT4 : 55|16@0- (-1,0) [0|65535] "" XXX
 
 CM_ SG_ 31 GEAR "13-P, 12-R, 11-N, 1-6-D";
+CM_ SG_ 1098 FORWARD_COLLISION_WARNING "The car's own BRAKE warning on the HUD (Smart Brake Support), separate from openpilot. Driver-confirmed in route 0000004a--2f8ca46f48 at 951.9 s, a lead braking hard at 47 mph. Lasts 0.16-1.6 s and clears when the driver brakes or the threat passes; BRAKE_PEDAL AEB_ACTIVE follows it by ~0.1 s, as does byte 0 bit 1 of 0x447 (not in this file). Also seen in routes 00000025 (132.0 s at a stop, 911.9 s), 00000029 (353.5 s, 1 mph close behind a stopped car), 00000033 (1149.5 s) and 0000003e (705.0 s, a false alarm on a car slowing in the next lane)";
 CM_ SG_ 159 AEB_ACTIVE "Set while automatic emergency braking holds the car at a stop; stays set after the pedal is released until the driver presses and releases the brake. Seen once, in route 00000006--df1210729d at 282.0-284.6 s (dash: AEB activated, press brake to drive away)";
 CM_ SG_ 157 DISTANCE_LESS "Distance button, closer. A press (~0.1 s) steps CRUZE_STATE DISTANCE_SETTING toward 4 (closest) about 0.25 s after it starts; at 4 it stays at 4. Set before 57 of 57 closer steps in the CX-30 logs (route 00000002--2702c05563 segment 22)";
 CM_ SG_ 157 DISTANCE_MORE "Distance button, farther. Steps DISTANCE_SETTING toward 1 (farthest); at 1 it stays at 1. Set before 51 of 51 farther steps in the CX-30 logs (route 00000002--2702c05563 segment 21)";
