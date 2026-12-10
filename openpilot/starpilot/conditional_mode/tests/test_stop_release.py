@@ -33,7 +33,7 @@ from types import SimpleNamespace
 from functools import lru_cache
 from openpilot.cereal import messaging
 from openpilot.selfdrive.controls.radard import get_RadarState_from_vision
-from openpilot.starpilot.conditional_mode.stop import STOP_MODEL_RELEASE_MARGIN_M
+from openpilot.starpilot.conditional_mode.stop import FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M
 from openpilot.starpilot.conditional_mode.stop_release import (LEAD_MIN_GAP_M, LEAD_PASS_MARGIN_M, MODEL_SPEED_FLOOR_MPS,
                                                                 StoppedLeadRelease)
 from openpilot.starpilot.longitudinal.tests import test_cem_green_release as green
@@ -129,7 +129,8 @@ def _lead_following_path(sm, extent):
   model.position.x = [x * extent / max(distances) for x in distances]
 
 
-def _release_ticks(extent_from_lead, commit_distance_m=3., lead_gap_m=None, near_speed=None, turn_signal=False):
+def _release_ticks(extent_from_lead, commit_distance_m=3., lead_gap_m=None, near_speed=None, turn_signal=False,
+                   bent=False, blinker='left'):
   cp = CarParams(openpilotLongitudinalControl=True, carFingerprint='MAZDA_CX30')
   owner = StoppedLeadRelease()
   detector = SimpleNamespace(committed=True, standstill_committed=True, standstill_reason='light', commit_distance_m=commit_distance_m)
@@ -146,10 +147,11 @@ def _release_ticks(extent_from_lead, commit_distance_m=3., lead_gap_m=None, near
           lead.dRel = lead_gap_m
     lead_m = max(lead.dRel for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo) if lead.present)
     _lead_following_path(sm, extent_from_lead(lead_m))
-    if turn_signal:
+    if turn_signal or bent:
       # a left turn that upstream's rule would count as one (over 3 m across, 45 m of path)
-      sm['carState'].leftBlinker = True
       sm['modelV2'].position.y = [-.6 * x for x in sm['modelV2'].position.x]
+    if turn_signal:
+      sm['carState'].leftBlinker, sm['carState'].rightBlinker = blinker == 'left', blinker == 'right'
     if near_speed is not None:
       # the model's speed ~0.16 s out, where its standstill jitter peaks
       sm['modelV2'].velocity.x[4] = near_speed
@@ -186,6 +188,18 @@ def test_signalled_turn_keeps_the_mazda_floors():
   results = _release_ticks(lambda lead_m: 34., lead_gap_m=2.3, turn_signal=True)
   assert not any(results[:10]) and all(results[10:])
   results = _release_ticks(lambda lead_m: 40., lead_gap_m=2.3, turn_signal=True)
+  assert not any(results[:10]) and all(results[10:])
+
+
+@pytest.mark.parametrize('signal', ('none', 'opposite'))
+def test_turning_plan_without_the_drivers_signal_keeps_the_straight_floor(signal):
+  # The lead turns off and the model bends after it while the driver signals nothing (or the other way):
+  # no lead-following release, which could pull away from a red light the lead turned on.
+  kwargs = {'turn_signal': signal == 'opposite', 'blinker': 'right', 'bent': True}
+  assert not any(_release_ticks(lambda lead_m: 40., **kwargs))
+  floor = FROZEN_RAW_STOP_DISTANCE_M + STOP_MODEL_RELEASE_MARGIN_M
+  assert not any(_release_ticks(lambda lead_m: floor - .5, **kwargs))
+  results = _release_ticks(lambda lead_m: floor + 1., **kwargs)
   assert not any(results[:10]) and all(results[10:])
 
 
