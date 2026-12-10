@@ -6,7 +6,7 @@ from openpilot.selfdrive.controls.radard import get_RadarState_from_vision
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.conditional_mode.projection import _standstill_path_extent
-from openpilot.starpilot.conditional_mode.stop import STOP_MODEL_RELEASE_MARGIN_M
+from openpilot.starpilot.conditional_mode.stop import FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M
 
 SOURCES = ('carState', 'carControl', 'controlsState', 'selfdriveState', 'radarState', 'modelV2')
 MAX_AGE_NS = 150_000_000
@@ -82,17 +82,25 @@ class StoppedLeadRelease:
         self.reset()
         return False
       extent = _standstill_path_extent(model)
-      turning = False
+      turning = signalled_bend = unsignalled_bend = False
       # Upstream's signalled-turn floors are stricter than the Mazda's own (4 m gap, 36 m path), so a Mazda keeps one rule.
       mazda = str(cp.carFingerprint).startswith('MAZDA')
-      if extent is not None and not mazda and car.leftBlinker != car.rightBlinker:
+      if extent is not None:
         x, y = tuple(model.position.x), tuple(model.position.y)
         if len(x) == len(y) and all(math.isfinite(v) for v in y):
           turn_displacement = y[-1] - y[0]
-          turning = (turn_displacement * (-1 if car.leftBlinker else 1) >= 3. and
-                     sum(math.hypot(b - a, d - c) for a, b, c, d in zip(x, x[1:], y, y[1:], strict=False)) >= MIN_TURN_PATH_M)
-      # A turn keeps its own floor here; a straight launch is judged against the lead below.
-      if extent is None or turning and extent < max(MIN_TURN_FORWARD_M, detector.commit_distance_m + STOP_MODEL_RELEASE_MARGIN_M):
+          bent = (abs(turn_displacement) >= 3. and
+                  sum(math.hypot(b - a, d - c) for a, b, c, d in zip(x, x[1:], y, y[1:], strict=False)) >= MIN_TURN_PATH_M)
+          signalled_bend = (bent and car.leftBlinker != car.rightBlinker and
+                            turn_displacement * (-1 if car.leftBlinker else 1) > 0.)
+          unsignalled_bend = bent and not signalled_bend
+          turning = signalled_bend and not mazda
+      # A turn keeps its own floor here; a straight launch is judged against the lead below. A plan that bends
+      # away without the driver's matching signal is no straight launch (the lead may be turning off ahead of
+      # a red light), so it keeps upstream's straight floor rather than the lead-following one.
+      if (extent is None or
+          turning and extent < max(MIN_TURN_FORWARD_M, detector.commit_distance_m + STOP_MODEL_RELEASE_MARGIN_M) or
+          unsignalled_bend and extent < max(FROZEN_RAW_STOP_DISTANCE_M, detector.commit_distance_m) + STOP_MODEL_RELEASE_MARGIN_M):
         self.reset()
         return False
       velocities, times = tuple(model.velocity.x), tuple(ModelConstants.T_IDXS)
