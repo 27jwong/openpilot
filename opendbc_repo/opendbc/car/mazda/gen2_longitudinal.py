@@ -173,6 +173,24 @@ class CarResponse:
 # out of a launch.
 MAX_GAS_OVERSHOOT = 0.30
 
+# While the car is clearly short of a braking plan, never send less braking than the plan itself.
+# The brake floor above banks P's lead into the integrator whenever the car is slow to start braking,
+# and that bank later holds the command above the plan for as long as the car stays short. Route
+# 0000004a 15:51-15:53 (47 mph, a lead braking from 46 to 26 mph): the CX-30 took ~0.5 s to start
+# braking, the integrator wound to +0.76, and -3.3 went out for a -3.5 plan until the driver braked.
+# Holding the integrator back instead fixed that stop but doubled the felt brake jabs over 21 drives
+# (191 -> 331 in replay), since the bank is also what keeps a late-starting car from then braking past
+# the plan. The cap leaves the integrator alone and only acts while the car brakes at least
+# SHORT_OF_PLAN_MARGIN less than the plan (filtered error, as the PI sees it). Its room grows one for one
+# as the car catches up, so it lets go without a step. It fades in over the first SHORT_OF_PLAN_FULL of
+# braking asked for (continuous where the target crosses zero) and between SHORT_OF_PLAN_SPEED_BP (stops
+# and the crawl, tuned on their own, are untouched). Replay over the same 21 drives: jabs 191 -> 195,
+# time the car sat 0.3+ short while the command was 0.1+ shallower than the plan 6.7 -> 2.2 s.
+SHORT_OF_PLAN_MARGIN = 0.30  # m/s^2
+SHORT_OF_PLAN_FULL = 0.50  # m/s^2 of braking asked for at which the cap is complete
+SHORT_OF_PLAN_SPEED_BP = [3.0, 6.0]  # m/s
+SHORT_OF_PLAN_OPEN = 2.0  # m/s^2 of room that switches the cap off (more than any command can be short of a plan)
+
 # At standstill a planner "go" has to hold this long before openpilot leaves its stop. GEN2 reports
 # no cruise standstill under openpilot long, so one frame of not-should-stop is otherwise enough,
 # and openpilot owns the standstill outright in the crawl zone. Route 00000022--89e0df5b7f 4:36:
@@ -269,6 +287,11 @@ class Gen2LongitudinalPolicy:
       if output < floor:
         self.pid.i += floor - output
         output = floor
+      short = -(error + self.error_delta)  # filtered: how much less the car brakes than the plan
+      room = max(SHORT_OF_PLAN_MARGIN - short, 0.0) + SHORT_OF_PLAN_OPEN * max(
+        1.0 - min(-target / SHORT_OF_PLAN_FULL, 1.0) if target < 0.0 else 1.0,
+        float(np.interp(speed, SHORT_OF_PLAN_SPEED_BP, [1.0, 0.0])))
+      output = min(output, target + room)
       # Mirror image on the gas side, also continuous where the target crosses zero.
       ceiling = max(target, 0.0) + MAX_GAS_OVERSHOOT
       if output > ceiling:

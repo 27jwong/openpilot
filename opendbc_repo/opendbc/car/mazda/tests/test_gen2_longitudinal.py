@@ -8,6 +8,7 @@ from opendbc.car.mazda.gen2_longitudinal import (KI, KP, MAX_BRAKE_OVERSHOOT, MA
                                                  LOW_SPEED_BRAKE_OVERSHOOT, RESPONSE_WARMUP_FRAMES, SHORTFALL_COMPENSATION_MAX,
                                                  STANDSTILL_GO_DWELL_FRAMES, LongCtrlState, brake_overshoot,
                                                  low_speed_shortfall, policy_for)
+from opendbc.car.mazda import gen2_longitudinal
 from opendbc.car.mazda.values import MazdaSafetyFlags
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.pid import PIDController
@@ -113,6 +114,72 @@ def test_brake_floor_is_continuous_where_the_target_crosses_zero():
   # At crawl speed the floor also carries the low-speed braking shortfall, so it is ~2x steeper in the target
   # there: this 0.02 target step moves it 0.022. Still no snap (the old one was 0.56).
   assert np.abs(np.diff(got)).max() < 0.03
+
+
+# Route 0000004a 15:51.00-15:52.85 at 20 Hz, 47.7 mph: the planner's target and the car's aEgo while a lead braked
+# from 46 to 26 mph. The car didn't start braking until ~15:51.8, then delivered -2.5..-2.8 until the driver braked.
+LEAD_BRAKE_TARGETS = [-0.1, -0.12, -0.22, -0.3, -0.41, -0.43, -0.6, -0.7, -0.85, -1.01, -1.16, -1.33, -1.33, -1.65,
+                      -1.8, -1.96, -2.09, -2.89, -2.95, -3.07, -3.11, -3.17, -3.21, -3.28, -3.46] + [-3.5] * 13
+LEAD_BRAKE_A_EGO = [-0.05, -0.02, 0.04, -0.0, -0.02, -0.03, -0.02, 0.02, 0.0, 0.03, -0.01, 0.0, -0.01, -0.01, -0.05,
+                    -0.1, -0.21, -0.34, -0.57, -0.83, -1.19, -1.56, -1.95, -2.33, -2.61, -2.7, -2.56, -2.53, -2.48,
+                    -2.49, -2.54, -2.65, -2.73, -2.79, -2.78, -2.74, -2.76, -2.65]
+
+
+def test_slow_brake_start_does_not_leave_the_command_short_of_the_plan():
+  # On the car this sent -3.24..-3.34 for the -3.5 plan from 15:52.2 on: the brake floor had banked P's lead
+  # into the integrator (+0.53..+0.76) while the CX-30 took ~0.5 s to start braking
+  targets = np.repeat(LEAD_BRAKE_TARGETS, 5)
+  a_ego = np.repeat(LEAD_BRAKE_A_EGO, 5)
+  policy = policy_for(make_cp())
+  pid = PIDController(KP, KI, pos_limit=2.0, neg_limit=-3.5, rate=1 / DT_CTRL)
+  got = run(policy, pid, targets, a_ego, speed=21.3)
+  full = np.flatnonzero(targets <= -3.5)[0]
+  assert got[full:].max() <= -3.5 + 1e-6
+  # the bound still holds everywhere on the way down
+  assert (got >= targets - MAX_BRAKE_OVERSHOOT - SHORTFALL_COMPENSATION_MAX - 1e-9).all()
+
+
+def uncapped(monkeypatch):
+  monkeypatch.setattr(gen2_longitudinal, "SHORT_OF_PLAN_MARGIN", 1e9)
+
+
+def both(monkeypatch, targets, a_ego, speed):
+  outs = []
+  for cap in (True, False):
+    with monkeypatch.context() as m:
+      if not cap:
+        uncapped(m)
+      pid = PIDController(KP, KI, pos_limit=2.0, neg_limit=-3.5, rate=1 / DT_CTRL)
+      outs.append(run(policy_for(make_cp()), pid, targets, a_ego, speed=speed))
+  return outs
+
+
+@pytest.mark.parametrize("speed, scale", [(2.0, 1.0), (20.0, 0.15)])
+def test_short_of_plan_cap_leaves_stops_and_light_braking_alone(monkeypatch, speed, scale):
+  # below SHORT_OF_PLAN_SPEED_BP (stops and the crawl) and for light braking the command is exactly as before
+  targets = np.repeat(LEAD_BRAKE_TARGETS, 5) * scale
+  a_ego = np.zeros_like(targets)
+  capped, plain = both(monkeypatch, targets, a_ego, speed)
+  assert np.array_equal(capped, plain)
+
+
+def test_short_of_plan_cap_does_nothing_while_the_car_keeps_up(monkeypatch):
+  targets = np.concatenate([np.linspace(0.0, -3.0, 60), np.full(140, -3.0)])
+  a_ego = targets + 0.25  # short of the plan, but by less than the margin
+  capped, plain = both(monkeypatch, targets, a_ego, 20.0)
+  assert np.array_equal(capped, plain)
+
+
+def test_short_of_plan_cap_lets_go_without_a_step(monkeypatch):
+  # the car is 2 m/s^2 short, then catches up over 1 s: the cap only ever deepens the command toward the plan
+  # and its room grows one for one with the car, so the command moves no faster than it does without it
+  targets = np.full(300, -3.0)
+  a_ego = np.concatenate([np.full(100, -1.0), np.linspace(-1.0, -3.0, 100), np.full(100, -3.0)])
+  capped, plain = both(monkeypatch, targets, a_ego, 20.0)
+  assert (capped <= plain + 1e-9).all()
+  changed = capped != plain
+  assert (capped[changed] >= targets[changed] - 1e-9).all()  # never past the plan
+  assert np.abs(np.diff(capped)).max() <= np.abs(np.diff(plain)).max() + 0.02
 
 
 def test_gas_overshoot_is_bounded_and_integrator_follows():
