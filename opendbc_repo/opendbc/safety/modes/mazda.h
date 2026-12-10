@@ -198,6 +198,17 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     .type = TorqueDriverLimited,
   };
 
+  // GEN2 (CX-30, torque interceptor) ramps faster than GEN3; must match CarControllerParams in car/mazda/values.py
+  const TorqueSteeringLimits MAZDA_GEN2_STEERING_LIMITS = {
+    .max_torque = 8000,
+    .max_rate_up = 60,
+    .max_rate_down = 100,
+    .max_rt_delta = 2250,  // (60*100hz*250000/1000000)*1.5
+    .driver_torque_multiplier = 1,
+    .driver_torque_allowance = 1400,
+    .type = TorqueDriverLimited,
+  };
+
   bool tx = true;
   // Check if msg is sent on the main BUS
   // steer cmd checks
@@ -220,7 +231,7 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   }
   if ((gen2 || gen3) && (msg->bus == MAZDA_AUX) && (msg->addr == MAZDA_TI_LKAS)) {
     int desired_torque = (int16_t)((msg->data[0] << 8) | msg->data[1]);  // signal is signed
-    if (steer_torque_cmd_checks(desired_torque, -1, MAZDA_2019_STEERING_LIMITS)) {
+    if (steer_torque_cmd_checks(desired_torque, -1, gen2 ? MAZDA_GEN2_STEERING_LIMITS : MAZDA_2019_STEERING_LIMITS)) {
       tx = false;
     }
   }

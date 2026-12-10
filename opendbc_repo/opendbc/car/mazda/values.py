@@ -36,6 +36,12 @@ class CarControllerParams:
       self.STEER_DRIVER_MULTIPLIER = 5      # weight driver torque
       self.STEER_DRIVER_FACTOR = 1           # from dbc
       self.STEER_ERROR_MAX = 3500            # max delta between torque cmd and torque motor
+    if CP.flags & MazdaSafetyFlags.GEN2:
+      # CX-30 (GEN2, torque interceptor): 45/80 held curve entries back by about a third of max torque for ~0.5 s.
+      # The interceptor adds this command to the torque sensor 1:1 with hand torque, which already ramps far faster.
+      # Must match MAZDA_GEN2_STEERING_LIMITS in safety/modes/mazda.h. Still inside the ISO 11270 jerk test.
+      self.STEER_DELTA_UP = 60              # torque increase per refresh
+      self.STEER_DELTA_DOWN = 100           # torque decrease per refresh
 
 class TI_STATE:
   DISCOVER = 0

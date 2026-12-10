@@ -97,11 +97,25 @@ class TestMazdaGen2Aol(unittest.TestCase):
   def test_torque_stays_inside_the_interceptor_limits(self):
     self.configure()
     self.arm_with_main_switch()
-    self.assertTrue(self.steer(45))
-    self.assertFalse(self.steer(45 + 46))  # more than 45 counts of rate up
+    self.assertTrue(self.steer(60))
+    self.assertFalse(self.steer(60 + 61))  # more than 60 counts of rate up (a rejection resets the limiter to 0)
+    self.assertTrue(self.steer(60))
+    self.assertTrue(self.steer(120))
+    self.assertTrue(self.steer(0))  # the firmware lets torque fall toward 0 freely; max_rate_down only binds against the driver
     self.assertFalse(self.steer(8001))
     self.assertFalse(self.steer(10, bus=0))  # not the interceptor bus
     self.assertFalse(self.steer(10, bus=2))
+
+  def test_real_time_rate_limit_allows_2250_counts_per_250_ms(self):
+    self.configure()
+    self.arm_with_main_switch()
+    start = 60
+    self.assertTrue(self.steer(start))  # time is frozen, so every command lands in the window this one starts
+    torque = start
+    while torque + 60 - start <= 2250:
+      torque += 60
+      self.assertTrue(self.steer(torque), torque)
+    self.assertFalse(self.steer(torque + 60))  # 2280 counts inside one window
 
   def test_stock_cruise_engagement_survives_brake_without_a_button(self):
     self.configure()
