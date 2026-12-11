@@ -10,7 +10,7 @@ from openpilot.common.parameterized import parameterized
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from openpilot.selfdrive.locationd.lagd import LateralLagEstimator, retrieve_initial_lag, retrieve_speed_bins, drop_state_from_other_default, \
-                                               masked_normalized_cross_correlation, speed_bin_idx, \
+                                               masked_normalized_cross_correlation, speed_bin_idx, save_speed_bins_on_exit, \
                                                BLOCK_NUM_NEEDED, BLOCK_SIZE, MIN_OKAY_WINDOW_SEC, VERSION, MIN_LAG, MAX_LAG, \
                                                SPEED_BIN_SPEEDS, SPEED_BIN_MIN_VEGO, SPEED_BIN_ENTRY_BUFFER_SEC, SPEED_BINS_PARAM
 from openpilot.common.params import Params
@@ -259,6 +259,77 @@ class TestLagd(OpenpilotTestCase):
       params.put(SPEED_BINS_PARAM, {**state, **change})
       assert retrieve_speed_bins(params, CP) is None
       assert params.get(SPEED_BINS_PARAM) is None
+
+  def test_speed_bins_keep_the_filling_block(self):
+    params = Params()
+    CP = get_test_car_params()
+    estimator = LateralLagEstimator(CP, DT)
+    # bin 0 hasn't filled a block yet, bin 1 has two and part of a third
+    for _ in range(28):
+      estimator.speed_bins[0].block_avg.update(0.5)
+    for lag, count in ((0.3, BLOCK_SIZE), (0.4, BLOCK_SIZE), (0.6, 28)):
+      for _ in range(count):
+        estimator.speed_bins[1].block_avg.update(lag)
+    params.put(SPEED_BINS_PARAM, estimator.get_speed_bins_state(CP))
+
+    restored = LateralLagEstimator(CP, DT)
+    restored.reset(restored.initial_lag, 0, retrieve_speed_bins(params, CP))
+    for before, after in zip(estimator.speed_bins[:2], restored.speed_bins[:2], strict=True):
+      assert after.block_avg.valid_blocks == before.block_avg.valid_blocks
+      assert after.block_avg.idx == 28
+      # the mean of the completed blocks, and the one that includes the filling block
+      assert after.block_avg.get()[0] == pytest.approx(before.block_avg.get()[0], nan_ok=True)
+      assert after.block_avg.get()[2] == pytest.approx(before.block_avg.get()[2])
+    # the filling block doesn't change the delay in use
+    assert restored.get_bin_lags() == pytest.approx(estimator.get_bin_lags())
+
+    # the rest of the block completes it, with the estimates from both drives in its mean
+    for _ in range(BLOCK_SIZE - 28):
+      restored.speed_bins[0].block_avg.update(0.2)
+    assert restored.speed_bins[0].block_avg.valid_blocks == 1
+    assert restored.speed_bins[0].block_avg.idx == 0
+    assert restored.speed_bins[0].block_avg.get()[0] == pytest.approx(0.28 * 0.5 + 0.72 * 0.2)
+
+  def test_speed_bins_add_up_over_short_drives(self):
+    params = Params()
+    CP = get_test_car_params()
+    for _ in range(4):
+      estimator = LateralLagEstimator(CP, DT)
+      estimator.reset(estimator.initial_lag, 0, retrieve_speed_bins(params, CP))
+      for _ in range(BLOCK_SIZE // 4):
+        estimator.speed_bins[2].block_avg.update(0.4)
+      estimator.speed_bins[2].last_estimate_t = 1.0
+      save_speed_bins_on_exit(params, estimator, CP)
+
+    bins = params.get(SPEED_BINS_PARAM)['bins']
+    assert bins[2]['validBlocks'] == 1 and bins[2]['blockFill'] == 0
+    assert bins[2]['lateralDelayEstimate'] == pytest.approx(0.4)
+
+  def test_speed_bins_exit_save_needs_a_new_estimate(self):
+    params = Params()
+    CP = get_test_car_params()
+    save_speed_bins_on_exit(params, LateralLagEstimator(CP, DT), CP)
+    assert params.get(SPEED_BINS_PARAM) is None
+
+  def test_speed_bins_without_a_usable_filling_block(self):
+    params = Params()
+    CP = get_test_car_params()
+    estimator = LateralLagEstimator(CP, DT)
+    estimator.reset(0.3, 0, [(0.4, 2), None, None, None, None, None])
+    state = estimator.get_speed_bins_state(CP)
+    old = {k: v for k, v in state['bins'][0].items() if k not in ('blockFill', 'blockFillEstimate', 'completedEstimate')}
+
+    # saved before the filling block was kept, or with one that makes no sense: the completed blocks still load
+    for extra in ({}, {'blockFill': BLOCK_SIZE, 'blockFillEstimate': 0.5, 'completedEstimate': 0.4},
+                  {'blockFill': -1, 'blockFillEstimate': 0.5, 'completedEstimate': 0.4},
+                  {'blockFill': 5, 'completedEstimate': 0.4},
+                  {'blockFill': 5, 'blockFillEstimate': None, 'completedEstimate': 0.4}):
+      params.put(SPEED_BINS_PARAM, {**state, 'bins': [{**old, **extra}, *state['bins'][1:]]})
+      restored = LateralLagEstimator(CP, DT)
+      restored.reset(0.3, 0, retrieve_speed_bins(params, CP))
+      assert restored.speed_bins[0].block_avg.valid_blocks == 2
+      assert restored.speed_bins[0].block_avg.idx == 0
+      assert restored.speed_bins[0].block_avg.get()[0] == pytest.approx(0.4)
 
   def test_state_dropped_when_default_changes(self):
     params = Params()
