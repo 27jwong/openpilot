@@ -206,9 +206,12 @@ class CarController(CarControllerBase):
         """
         if CS.out.standstill: # if we're stopped
           if not self.hold_delay.active(): # and we have been stopped for more than hold_delay duration. This prevents a hard brake if we aren't fully stopped.
+            # GEN2 with openpilot long reports no cruise standstill, so cruiseControl.resume never fires,
+            # and this tree's LongControl goes straight from stopping to pid (no starting state): the
+            # planner leaving stopping is the go signal.
             if ((CC.cruiseControl.resume and CC.actuators.longControlState != LongCtrlState.stopping) or
                 CC.cruiseControl.override or CS.out.gasPressed or
-                (CC.actuators.longControlState == LongCtrlState.starting) or CS.acc["RESUME"]): # if we are resuming or overriding, we want to release the brake
+                (CC.actuators.longControlState in (LongCtrlState.starting, LongCtrlState.pid)) or CS.acc["RESUME"]): # if we are resuming or overriding, we want to release the brake
               self.resume_timer.reset() # reset the resume timer so its active
             else: # otherwise we're holding
               hold = self.hold_timer.active() # hold for 6s. This allows the electric brake to hold the car.
