@@ -4,6 +4,7 @@ import numpy as np
 import capnp
 from collections import deque
 from functools import partial
+from typing import NamedTuple
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
@@ -186,6 +187,16 @@ class BlockAverage:
     return valid_mean, valid_std, current_mean, current_std
 
 
+class SavedBin(NamedTuple):
+  """What a speed bin carries from one drive to the next. Most drives don't give a bin a whole block,
+  so the block that was still filling comes along too."""
+  lag: float
+  valid_blocks: int
+  fill: int = 0  # estimates in the filling block
+  fill_lag: float = 0.0  # their mean
+  completed_lag: float = 0.0  # mean of the completed blocks, only used when fill > 0
+
+
 class SpeedBin:
   def __init__(self, speed: float, window_len: int, num_blocks: int, block_size: int, valid_blocks: int, initial_value: float):
     self.speed = speed
@@ -254,7 +265,7 @@ class LateralLagEstimator:
 
     self.reset(self.initial_lag, 0)
 
-  def reset(self, initial_lag: float, valid_blocks: int, bin_states: list[tuple[float, int] | None] | None = None):
+  def reset(self, initial_lag: float, valid_blocks: int, bin_states: list[SavedBin | tuple[float, int] | None] | None = None):
     window_len = int(self.window_sec / self.dt)
     self.points = Points(window_len)
     self.block_avg = BlockAverage(self.block_count, self.block_size, valid_blocks, initial_lag)
@@ -263,8 +274,14 @@ class LateralLagEstimator:
       bin_states = [None] * len(SPEED_BIN_SPEEDS)
     self.speed_bins = []
     for speed, state in zip(SPEED_BIN_SPEEDS, bin_states, strict=True):
-      bin_lag, bin_valid_blocks = state if state is not None else (initial_lag, 0)
-      self.speed_bins.append(SpeedBin(speed, window_len, self.block_count, self.block_size, bin_valid_blocks, bin_lag))
+      saved = SavedBin(*state) if state is not None else SavedBin(initial_lag, 0)
+      filling = 0 < saved.fill < self.block_size
+      speed_bin = SpeedBin(speed, window_len, self.block_count, self.block_size, saved.valid_blocks,
+                           saved.completed_lag if filling else saved.lag)
+      if filling:
+        speed_bin.block_avg.values[speed_bin.block_avg.block_idx] = saved.fill_lag
+        speed_bin.block_avg.idx = saved.fill
+      self.speed_bins.append(speed_bin)
 
   def get_status(self, block_avg: BlockAverage) -> log.LateralDelay.Status:
     valid_mean_lag, valid_std, _, _ = block_avg.get()
@@ -297,19 +314,27 @@ class LateralLagEstimator:
     return [self.get_bin_lag(speed_bin, global_lag) for speed_bin in self.speed_bins]
 
   def get_speed_bins_state(self, CP: car.CarParams) -> dict:
-    return {
-      'version': VERSION,
-      'carFingerprint': CP.carFingerprint,
-      'initialLag': float(self.initial_lag),
-      'bins': [{
+    bins = []
+    for speed_bin, bin_lag in zip(self.speed_bins, self.get_bin_lags(), strict=True):
+      block_avg = speed_bin.block_avg
+      estimate, estimate_std = self.get_estimate(block_avg)
+      completed_lag = block_avg.get()[0]
+      bins.append({
         'speed': speed_bin.speed,
         'lateralDelay': float(bin_lag),
         'lateralDelayEstimate': float(estimate),
         'lateralDelayEstimateStd': float(estimate_std),
-        'validBlocks': int(speed_bin.block_avg.valid_blocks),
-        'status': STATUS_NAMES[self.get_status(speed_bin.block_avg)],
-      } for speed_bin, bin_lag, (estimate, estimate_std)
-        in zip(self.speed_bins, self.get_bin_lags(), (self.get_estimate(b.block_avg) for b in self.speed_bins), strict=True)],
+        'validBlocks': int(block_avg.valid_blocks),
+        'status': STATUS_NAMES[self.get_status(block_avg)],
+        'blockFill': int(block_avg.idx),
+        'blockFillEstimate': float(block_avg.values[block_avg.block_idx].item()),
+        'completedEstimate': float(completed_lag if np.isfinite(completed_lag) else estimate),
+      })
+    return {
+      'version': VERSION,
+      'carFingerprint': CP.carFingerprint,
+      'initialLag': float(self.initial_lag),
+      'bins': bins,
     }
 
   def get_msg(self, valid: bool, debug: bool = False) -> capnp._DynamicStructBuilder:
@@ -499,7 +524,17 @@ def drop_state_from_other_default(params: Params, initial_lag: float):
     params.remove("LiveDelay")
 
 
-def retrieve_speed_bins(params: Params, CP: car.CarParams) -> list[tuple[float, int] | None] | None:
+def saved_bin(b: dict) -> SavedBin:
+  saved = SavedBin(float(b['lateralDelayEstimate']), int(b['validBlocks']))
+  # a table saved without a filling block, or with a broken one, still restores its completed blocks
+  fill = int(b.get('blockFill', 0))
+  fill_lag, completed_lag = b.get('blockFillEstimate'), b.get('completedEstimate')
+  if 0 < fill < BLOCK_SIZE and all(isinstance(x, (int, float)) and np.isfinite(x) for x in (fill_lag, completed_lag)):
+    saved = saved._replace(fill=fill, fill_lag=float(fill_lag), completed_lag=float(completed_lag))
+  return saved
+
+
+def retrieve_speed_bins(params: Params, CP: car.CarParams) -> list[SavedBin | None] | None:
   # saved bins are only reused for the same car, version and bin layout
   saved = params.get(SPEED_BINS_PARAM)
   if saved is None:
@@ -509,13 +544,19 @@ def retrieve_speed_bins(params: Params, CP: car.CarParams) -> list[tuple[float, 
     assert saved['carFingerprint'] == CP.carFingerprint, "Car model mismatch"
     bins = saved['bins']
     assert np.allclose([b['speed'] for b in bins], SPEED_BIN_SPEEDS), "Different speed bin layout"
-    return [(float(b['lateralDelayEstimate']), int(b['validBlocks']))
-            if 0 <= b['validBlocks'] <= BLOCK_NUM and b['status'] != 'invalid' else None
+    return [saved_bin(b) if 0 <= b['validBlocks'] <= BLOCK_NUM and b['status'] != 'invalid' else None
             for b in bins]
   except Exception as e:
     cloudlog.error(f"Failed to retrieve lag speed bins: {e}")
     params.remove(SPEED_BINS_PARAM)
   return None
+
+
+def save_speed_bins_on_exit(params: Params, lag_learner: LateralLagEstimator, CP: car.CarParams):
+  # without this, up to a minute of the filling blocks is lost at the end of every drive. A drive that
+  # took no estimate has nothing to add, so it leaves the saved table alone
+  if any(speed_bin.last_estimate_t > 0 for speed_bin in lag_learner.speed_bins):
+    params.put(SPEED_BINS_PARAM, lag_learner.get_speed_bins_state(CP), block=True)
 
 
 def main():
@@ -538,24 +579,27 @@ def main():
     lag, valid_blocks = initial_lag_params
     lag_learner.reset(lag, valid_blocks, retrieve_speed_bins(params, CP))
 
-  while True:
-    sm.update()
-    if sm.all_checks():
-      for which in sorted(sm.updated.keys(), key=lambda x: sm.logMonoTime[x]):
-        if sm.updated[which]:
-          t = sm.logMonoTime[which] * 1e-9
-          lag_learner.handle_log(t, which, sm[which])
-      lag_learner.update_points()
+  try:
+    while True:
+      sm.update()
+      if sm.all_checks():
+        for which in sorted(sm.updated.keys(), key=lambda x: sm.logMonoTime[x]):
+          if sm.updated[which]:
+            t = sm.logMonoTime[which] * 1e-9
+            lag_learner.handle_log(t, which, sm[which])
+        lag_learner.update_points()
 
-    # 4Hz driven by deviceMotion
-    if sm.frame % 5 == 0:
-      lag_learner.update_estimate()
-      lag_msg = lag_learner.get_msg(sm.all_checks(), DEBUG)
-      lag_msg_dat = geometry_owner.delay(lag_msg).to_bytes()
-      pm.send('lateralDelay', lag_msg_dat)
+      # 4Hz driven by deviceMotion
+      if sm.frame % 5 == 0:
+        lag_learner.update_estimate()
+        lag_msg = lag_learner.get_msg(sm.all_checks(), DEBUG)
+        lag_msg_dat = geometry_owner.delay(lag_msg).to_bytes()
+        pm.send('lateralDelay', lag_msg_dat)
 
-      if sm.frame % 1200 == 0: # cache every 60 seconds
-        put_cache(params, "LiveDelay", lag_msg)
-        speed_bins = lag_learner.get_speed_bins_state(CP)
-        params.put(SPEED_BINS_PARAM, speed_bins)
-        cloudlog.event("lagd speed bins", bins=speed_bins['bins'])
+        if sm.frame % 1200 == 0: # cache every 60 seconds
+          put_cache(params, "LiveDelay", lag_msg)
+          speed_bins = lag_learner.get_speed_bins_state(CP)
+          params.put(SPEED_BINS_PARAM, speed_bins)
+          cloudlog.event("lagd speed bins", bins=speed_bins['bins'])
+  finally:
+    save_speed_bins_on_exit(params, lag_learner, CP)
