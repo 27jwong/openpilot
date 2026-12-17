@@ -128,6 +128,7 @@ class TestProcessRecovery(unittest.TestCase):
   def test_learner_recovers_with_backoff_onroad_and_parked(self):
     from openpilot.system.manager.process_config import managed_processes
     configured = managed_processes["steerlearnerd"]
+    self.params.put_bool("FrictionLearningOnly", False)
     assert isinstance(configured, process.PythonProcess)
     self.assertTrue(configured.restart_on_exit)
     p = process.PythonProcess(configured.name, configured.module, configured.should_run,
