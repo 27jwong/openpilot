@@ -2,11 +2,12 @@
 from math import exp, fabs
 import numpy as np
 
-from opendbc.car import get_safety_config, structs
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarInterfaceBase, TorqueFromLateralAccelCallbackType, LateralAccelFromTorqueCallbackType
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
+from opendbc.car.mazda import cx30_steer_table
 from opendbc.car.mazda.values import CAR, LKAS_LIMITS, MazdaSafetyFlags, MazdaSafetyFlags, GEN1, GEN2, GEN3
 from openpilot.common.params import Params
 
@@ -92,8 +93,8 @@ class CarInterface(CarInterfaceBase):
       return self.lateral_accel_from_torque_linear
 
   def torque_from_lateral_accel_at_speed(self):
-    """Speed-aware conversion for the Stock torque controller: (lateral_acceleration, v_ego, torque_params) -> torque.
-    None for cars whose curve does not change with speed."""
+    """Speed-aware conversion for the Stock torque controller: (lateral_acceleration, v_ego, torque_params, roll) ->
+    torque. None for cars whose curve does not change with speed."""
     highway = HIGHWAY_NON_LINEAR_TORQUE_PARAMS.get(self.CP.carFingerprint)
     if highway is None:
       return None
@@ -101,14 +102,29 @@ class CarInterface(CarInterfaceBase):
     highway_torque = [_siglin_torque(x, highway) for x in lataccel_values]
     low, high = HIGHWAY_TORQUE_CURVE_SPEEDS
 
-    def torque_from_lateral_accel_siglin_at_speed(lateral_acceleration: float, v_ego: float,
-                                                  torque_params: structs.CarParams.LateralTorqueTuning):
+    def curve(lateral_acceleration: float, v_ego: float) -> float:
       weight = float(np.clip((v_ego - low) / (high - low), 0.0, 1.0))
       town = np.interp(lateral_acceleration, lataccel_values, town_torque)
       if weight == 0.0:
         return float(town)
       return float((1.0 - weight) * town + weight * np.interp(lateral_acceleration, lataccel_values, highway_torque))
-    return torque_from_lateral_accel_siglin_at_speed
+
+    t = cx30_steer_table
+    speeds, accels, table = np.array(t.SPEEDS), np.array(t.LATERAL_ACCELS), np.array(t.TORQUE)
+
+    def torque_from_lateral_accel_cx30_table(lateral_acceleration: float, v_ego: float,
+                                             torque_params: structs.CarParams.LateralTorqueTuning, roll: float = 0.0):
+      # The controller has taken openpilot's full road-roll correction off; give back the share the car doesn't need.
+      share = float(np.interp(v_ego, t.ROLL_SPEEDS, t.ROLL_FACTORS))
+      lateral_acceleration += (1.0 - share) * ACCELERATION_DUE_TO_GRAVITY * roll
+      if not accels[0] <= lateral_acceleration <= accels[-1]:
+        return curve(lateral_acceleration, v_ego)  # the table hands back to the curves well before its edges
+      v = float(np.clip(v_ego, speeds[0], speeds[-1]))
+      i = int(np.clip(np.searchsorted(speeds, v) - 1, 0, len(speeds) - 2))
+      f = (v - speeds[i]) / (speeds[i + 1] - speeds[i])
+      return float((1.0 - f) * np.interp(lateral_acceleration, accels, table[i]) +
+                   f * np.interp(lateral_acceleration, accels, table[i + 1]))
+    return torque_from_lateral_accel_cx30_table
 
 
   @staticmethod
