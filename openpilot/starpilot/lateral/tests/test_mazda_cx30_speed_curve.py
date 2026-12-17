@@ -3,7 +3,6 @@ import pytest
 from openpilot.cereal import log
 from opendbc.car import structs
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.mazda.interface import HIGHWAY_NON_LINEAR_TORQUE_PARAMS, NON_LINEAR_TORQUE_PARAMS, _siglin_torque
 from opendbc.car.mazda.values import CAR
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
@@ -15,24 +14,26 @@ def controller(car, mode=ControllerMode.STANDARD):
   return LatControlTorque(cp.as_reader(), interfaces[car](cp), .01, controller_mode=mode), VehicleModel(cp)
 
 
-def torque_for(control, vm, speed, lat_accel, monkeypatch):
+def torque_for(control, vm, speed, lat_accel, monkeypatch, roll=0.0):
   # Pin the PID output so the test sees only the lat-accel -> torque conversion the controller applies.
   monkeypatch.setattr(control.pid, 'update', lambda *args, **kwargs: lat_accel)
   state = structs.CarState()
   state.vEgo = speed
-  torque, _, pid_log = control.update(True, state, vm, log.VehicleParameters.new_message(), False, 0.0, False, .45)
+  params = log.VehicleParameters.new_message()
+  params.roll = roll
+  torque, _, pid_log = control.update(True, state, vm, params, False, 0.0, False, .45)
   return -torque, pid_log
 
 
 @pytest.mark.parametrize('lat_accel', (-1.5, -0.4, 0.0, 0.2, 1.0))
-def test_cx30_stock_uses_the_town_curve_in_town_and_the_highway_curve_on_the_highway(lat_accel, monkeypatch):
+@pytest.mark.parametrize('roll', (0.0, -0.03, 0.04))
+def test_cx30_stock_converts_through_the_car_table_with_the_road_roll(lat_accel, roll, monkeypatch):
   control, vm = controller(CAR.MAZDA_CX_30)
-  town = _siglin_torque(lat_accel, NON_LINEAR_TORQUE_PARAMS[CAR.MAZDA_CX_30])
-  highway = _siglin_torque(lat_accel, HIGHWAY_NON_LINEAR_TORQUE_PARAMS[CAR.MAZDA_CX_30])
-  assert torque_for(control, vm, 15.0, lat_accel, monkeypatch)[0] == pytest.approx(town, abs=2e-3)
-  assert torque_for(control, vm, 30.0, lat_accel, monkeypatch)[0] == pytest.approx(highway, abs=2e-3)
-  # halfway through the 20-25 m/s blend
-  assert torque_for(control, vm, 22.5, lat_accel, monkeypatch)[0] == pytest.approx((town + highway) / 2, abs=2e-3)
+  cp = interfaces[CAR.MAZDA_CX_30].get_non_essential_params(CAR.MAZDA_CX_30)
+  table = interfaces[CAR.MAZDA_CX_30](cp).torque_from_lateral_accel_at_speed()
+  for speed in (8.0, 15.0, 22.5, 30.0):
+    expected = table(lat_accel, speed, control.torque_params, roll)
+    assert torque_for(control, vm, speed, lat_accel, monkeypatch, roll)[0] == pytest.approx(expected, abs=1e-6)
 
 
 def test_cx30_highway_torque_is_capped_at_full_scale(monkeypatch):
