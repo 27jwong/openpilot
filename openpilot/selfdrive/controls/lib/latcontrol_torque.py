@@ -75,7 +75,8 @@ class LatControlTorque(LatControl):
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
     self.lateral_accel_from_torque = CI.lateral_accel_from_torque()
-    # A car whose torque curve changes with speed (Mazda CX-30) hands the Stock controller a speed-aware conversion. The
+    # A car whose torque curve changes with speed (Mazda CX-30) hands the Stock controller a speed-aware conversion, which
+    # also gets the road roll so it can decide how much of the roll correction above it actually needs. The
     # PID limits stay on the speed-independent curve (FLM's baseline checks compare against it); the speed-aware torque is
     # clipped to steer_max instead, so saturation is still reported where the car runs out of torque.
     speed_conversion = getattr(CI, 'torque_from_lateral_accel_at_speed', None)
@@ -253,7 +254,7 @@ class LatControlTorque(LatControl):
         from openpilot.starpilot.car.volkswagen.torque_response import unwind_low_speed
         output_lataccel = unwind_low_speed(output_lataccel, CS.vEgo, setpoint, future_desired_lateral_accel, self.pid.k_p)
       if self.torque_from_lateral_accel_at_speed is not None:
-        output_torque = float(np.clip(self.torque_from_lateral_accel_at_speed(output_lataccel, CS.vEgo, self.torque_params),
+        output_torque = float(np.clip(self.torque_from_lateral_accel_at_speed(output_lataccel, CS.vEgo, self.torque_params, params.roll),
                                       -self.steer_max, self.steer_max))
       else:
         output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
