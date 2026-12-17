@@ -78,6 +78,10 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 
 def steering_learning(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Fork: torqued's friction learning runs in its own process (gated by learning_allowed), so
+  # the parked route-analysis daemon (~40% CPU offroad) can stay off while Auto Learn is On.
+  if params.get_bool("FrictionLearningOnly"):
+    return False
   if not started:
     return True  # Parked route analysis; current preference is checked before any tune write.
   from openpilot.starpilot.lateral.learning_preferences import read_preference
