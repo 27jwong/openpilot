@@ -60,6 +60,7 @@ from openpilot.starpilot.aol.vehicle import policy_for as axis_policy_for, ordin
 from openpilot.starpilot.feature_capabilities import lateral_supported
 from openpilot.starpilot.controllers.mode_actions import SwitchbackStatusOwner, SwitchbackCooldown, ModeActionOwner
 from openpilot.starpilot.conditional_mode.runtime_settings import experimental_available
+from openpilot.starpilot.conditional_mode.traffic_chill import traffic_chill_active
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
 from openpilot.starpilot.car.volkswagen.aol import known_mqb_park_pause, mqb_esc_off_lateral_only, mqb_esc_state_current
@@ -2389,7 +2390,7 @@ class SelfdriveD:
       if not previous_deferred and self.defer_expired_axis_publication(CS, initial_state, now_ns=now_ns):
         self.aol_axis_publication_deferred = True
         self.update_alerts(CS)
-        self.experimental_mode = self.requested_experimental_mode
+        self.experimental_mode = self.requested_experimental_mode and not self.traffic_chill()
         self.publish_selfdriveState(CS, axis_published=True)
         self.CS_prev = CS
         del self.aol_step_input_proof
@@ -2681,13 +2682,20 @@ class SelfdriveD:
       if not self.aol_axis_publication_deferred:
         self.publish_axis_proof(CS, source_context=(initial_state, not previous_deferred))
     self.update_alerts(CS)
-    self.experimental_mode = self.requested_experimental_mode
+    self.experimental_mode = self.requested_experimental_mode and not self.traffic_chill()
 
     self.publish_selfdriveState(CS, axis_published=axis_published)
 
     self.CS_prev = CS
     # Preserve an explicit None during a new engagement; retire it after publication.
     del self.aol_step_input_proof
+
+  def traffic_chill(self) -> bool:
+    # Traffic Mode drives in Chill (conditional_mode/traffic_chill.py); fail open to the saved request.
+    if not self.switchback_capable:
+      return False
+    device = self.sm['deviceState']
+    return traffic_chill_active(self.sm, int(device.startedMonoTime) if device.started else 0)
 
   def refresh_saved_driving_mode(self, now_ns: int):
     # Safe Mode keeps the existing conservative longitudinal fallback.
