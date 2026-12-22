@@ -534,6 +534,9 @@ class UIState:
 
 
 class Device:
+  sleep_view = None  # may light a sleeping screen (StarPilot see-through)
+  sleep_lit = False
+
   def __init__(self):
     self._ignition = False
     self._interaction_time: float = -1
@@ -682,7 +685,7 @@ class Device:
     if MICI_NIGHT_MODE and saved == AUTO:
       brightness = max(brightness, BACKLIGHT_MIN)
     brightness = round(brightness)
-    if not self._awake:
+    if not self._awake and not self.sleep_lit:
       brightness = 0
 
     if brightness != self._last_brightness:
@@ -763,15 +766,19 @@ class Device:
       HARDWARE.set_display_power(True)
 
   def _set_awake(self, on: bool, *, after_frame: bool = False):
+    lit = not on and ui_state.started and self.sleep_view is not None and self.sleep_view.ready()
     if on != self._awake:
       self._awake = on
       self._display_wake_pending = on and after_frame
       cloudlog.debug(f"setting display power {int(on)}")
       if not self._display_wake_pending:
-        HARDWARE.set_display_power(on)
+        HARDWARE.set_display_power(on or lit)
       gui_app.set_should_render(on)
     elif on and not after_frame:
       self.finish_display_wake()
+    elif lit != self.sleep_lit:
+      HARDWARE.set_display_power(lit)
+    self.sleep_lit = lit
 
 
 # Global instance

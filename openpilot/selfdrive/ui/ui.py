@@ -59,6 +59,9 @@ def main():
   print(f"UI: {'StarPilot' if selection.custom else 'upstream'} selected ({selection.reason})", file=sys.stderr, flush=True)
   star_ui = selection.custom
   gui_app.init_window("UI")
+  if BIG_UI and ui_state.replay_clock is None:
+    from openpilot.starpilot.ui.see_through import see_through
+    gui_app.sleep_view = device.sleep_view = see_through
   if star_ui:
     from openpilot.starpilot.ui.runtime_app import StarMainLayout, StarMiciMainLayout
     from openpilot.starpilot.ui.layout_preview_runtime import LayoutPreviewRuntime

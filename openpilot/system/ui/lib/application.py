@@ -300,6 +300,7 @@ class GuiApplication:
     self._last_mouse_event: MouseEvent = MouseEvent(MousePos(0, 0), 0, False, False, False, 0.0)
 
     self._should_render = True
+    self.sleep_view = None  # may light a sleeping screen (StarPilot see-through)
 
     # Debug variables
     self._mouse_history: deque[MousePosWithTime] = deque(maxlen=MOUSE_THREAD_RATE)
@@ -744,9 +745,10 @@ class GuiApplication:
           self._auto_timing_end = 0.0
           self._auto_timing_samples.clear()
           self._collect_frame_timing = None
-          if PC:
-            rl.poll_input_events()
-          time.sleep(1 / self._target_fps)
+          if self.sleep_view is None or not self.sleep_view.draw_asleep(self.width, self.height):
+            if PC:
+              rl.poll_input_events()
+            time.sleep(1 / self._target_fps)
           yield False, 0.0, 0.0
           continue
 

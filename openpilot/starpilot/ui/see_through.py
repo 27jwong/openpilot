@@ -1,0 +1,357 @@
+"""See-through standby: a sleeping comma 3X shows the piece of road it hides from the driver.
+
+Distances are metres in the device frame (x forward, y right, z down) from the middle of the screen.
+"""
+
+from functools import cache
+import time
+
+import numpy as np
+
+from openpilot.cereal import log, messaging
+from openpilot.cereal.visionipc import VisionStreamType
+from msgq.visionipc import VisionIpcClient
+from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.swaglog import cloudlog
+from openpilot.common.transformations.camera import view_frame_from_device_frame
+from openpilot.common.transformations.orientation import rot_from_euler
+from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+from openpilot.selfdrive.ui.ui_state import device, live_params, ui_state
+from openpilot.starpilot.schema_cache import get_cache
+from openpilot.starpilot.ui.raylib import rl
+from openpilot.system.ui.lib.application import FontWeight, MouseEvent, MousePos, TextAlignment, gui_app
+from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.widgets.button import Button, ButtonStyle
+from openpilot.system.ui.widgets.label import gui_label
+
+PARAM = "SeeThroughScreen"
+# distance: eyes to screen in cm; eye: -1 left, 0 between, 1 right; shift: how far the picture was dragged right and down in mm
+DEFAULTS = {"enabled": False, "distance": 70, "eye": 0, "shift": (0.0, 0.0)}
+DISTANCE_LIMITS = (40, 120)
+SHIFT_LIMIT = 60
+EYES = {-1: "Left Eye", 0: "Both Eyes", 1: "Right Eye"}
+
+# comma 3X, measured from photos of the device (about 2 mm)
+SCREEN_SIZE = (0.137, 0.068)
+WIDE_LENS = np.array([0.02, -0.0395, -0.0185])
+CABIN_LENS = np.array([0.0, 0.0, 0.045])
+WIDE_FOCAL = 605.0  # pixels per radian: a fisheye, fitted on recorded turns; DEVICE_CAMERAS' flat lens is degrees off out here
+FACE_SCALE = np.array([1928, 1208]) / 598.0  # facePosition to slope, as in selfdrive/monitoring/policy.py
+EYES_ABOVE_FACE = 0.035  # the tracked point is about the nose tip
+HALF_EYE_SPACING = 0.0315
+CAMERA_HEIGHT = 1.22  # until calibrated
+TYPICAL_FACE = (0.164, -0.049)  # a left-hand-drive driver, until a face has been seen
+FACE_SMOOTHING = 0.1  # seconds
+MAX_FRAME_AGE = 0.5  # seconds
+MAX_SILENCE = 1.0  # seconds without selfdriveState
+# Moving the picture on with the car suits the road but misplaces traffic keeping pace; by the upper speed it no longer helps the road.
+SHIFT_FADE_SPEEDS = (22.0, 27.0)  # m/s
+SHOWN_LATER = 0.04  # seconds from drawing to the middle of the picture's time on screen (estimated)
+FULL_LIGHT = 70.0  # the camera's light reading is 96-100 by day and 0 at night
+
+SHADER = """
+  #version 300 es
+  #extension GL_OES_EGL_image_external_essl3 : enable
+  precision highp float;
+  in vec2 fragTexCoord;
+  uniform samplerExternalOES texture0;
+  uniform vec3 row0;
+  uniform vec3 row1;
+  uniform vec3 row2;
+  uniform vec3 start;
+  uniform vec3 closeness;
+  uniform vec2 frame_size;
+  uniform float focal;
+  uniform float light;
+  out vec4 fragColor;
+  // One camera pixel covers about 18 screen pixels, so blend with a cubic B-spline (four linear reads).
+  vec3 smooth_sample(vec2 pixel) {
+    pixel -= 0.5;
+    vec2 f = fract(pixel);
+    pixel -= f;
+    vec2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    vec2 w3 = f * f * f / 6.0;
+    vec2 near = w0 + w1;
+    vec2 a = (pixel - 0.5 + w1 / near) / frame_size;
+    vec2 b = (pixel + 1.5 + w3 / (1.0 - near)) / frame_size;
+    vec3 top = mix(texture(texture0, vec2(b.x, a.y)).rgb, texture(texture0, a).rgb, near.x);
+    vec3 bottom = mix(texture(texture0, b).rgb, texture(texture0, vec2(a.x, b.y)).rgb, near.x);
+    return mix(bottom, top, near.y);
+  }
+  void main() {
+    vec3 screen = vec3(fragTexCoord, 1.0);
+    vec3 ray = vec3(dot(row0, screen), dot(row1, screen), dot(row2, screen));
+    ray += max(dot(closeness, screen), 0.0) * start;  // the road; above the horizon everything is far away
+    float off_axis = max(length(ray.xy), 1e-6);
+    vec2 pixel = 0.5 * frame_size + focal * atan(off_axis, ray.z) / off_axis * ray.xy;
+    fragColor = vec4(light * smooth_sample(pixel), 1.0);
+  }
+  """
+
+
+UNIFORM_TYPES = {
+  **dict.fromkeys(("row0", "row1", "row2", "start", "closeness"), rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3),
+  "frame_size": rl.ShaderUniformDataType.SHADER_UNIFORM_VEC2,
+  **dict.fromkeys(("focal", "light"), rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT),
+}
+
+
+def eye_position(face, distance: float, eye: int) -> np.ndarray:
+  """Where the driver's eye is, from driver monitoring's facePosition and the eyes-to-screen distance."""
+  x, y = FACE_SCALE * face
+  ray = np.array([-1.0, -x, y])  # the cabin camera looks backwards: its right is the car's left
+  offset = CABIN_LENS + [0.0, eye * HALF_EYE_SPACING, -EYES_ABOVE_FACE]
+  return offset + distance * ray / np.linalg.norm(ray)
+
+
+def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, road_height: float, travel: float = 0.0, turn: float = 0.0):
+  """The shader's rows, start and closeness: what the eye sees through each spot of the screen, as seen by the wide camera.
+
+  The camera's picture is from before the car went `travel` metres and turned `turn` radians right.
+  """
+  (width, height), (right, down) = SCREEN_SIZE, np.asarray(shift) / 1000
+  ray_from_screen = np.array([[0.0, 0.0, 0.0], [width, 0.0, -width / 2 - right], [0.0, height, -height / 2 - down]])
+  ray_from_screen[:, 2] -= eye
+  device_from_road = rot_from_euler(road_euler)
+  forward, road_down = device_from_road[:, 0], device_from_road[:, 2]
+  closeness = road_down @ ray_from_screen / (road_height - road_down @ eye)  # 1 / how many rays it takes to reach the road
+  camera_from_device = view_frame_from_device_frame @ rot_from_euler(wide_from_device_euler)
+  camera_from_now = camera_from_device @ rot_from_euler(road_down * turn)
+  start = camera_from_now @ (eye + forward * travel) - camera_from_device @ WIDE_LENS
+  return camera_from_now @ ray_from_screen, start, closeness
+
+
+def read_settings() -> dict:
+  return {**DEFAULTS, **(ui_state.params.get(PARAM) or {})}
+
+
+@cache
+def saved_calibration():
+  """The last drive's camera alignment, for use before calibration has been heard on this one."""
+  saved = get_cache(ui_state.params, "CalibrationParams")
+  return messaging.log_from_bytes(saved, log.Event).extrinsicsCalibration if saved else None
+
+
+def camera_alignment() -> tuple[list[float], list[float], float]:
+  calibration = ui_state.sm["extrinsicsCalibration"]
+  if len(calibration.wideFromDeviceEuler) != 3:
+    calibration = saved_calibration()
+  if calibration is None or len(calibration.wideFromDeviceEuler) != 3 or len(calibration.rpyCalib) != 3:
+    return [0.0] * 3, [0.0] * 3, CAMERA_HEIGHT
+  height = calibration.height[0] if len(calibration.height) else CAMERA_HEIGHT
+  return list(calibration.wideFromDeviceEuler), list(calibration.rpyCalib), height
+
+
+class WideWindow(CameraView):
+  FRAGMENT_SHADER = SHADER
+
+  def __init__(self):
+    super().__init__("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD)
+    self.uniforms: dict[str, np.ndarray] = {}
+
+  def _init_clients(self, name, stream_type):
+    self._clients = {stream_type: VisionIpcClient(name, stream_type, conflate=True)}
+    self.client = self._clients[stream_type]
+
+  def _init_color_uniforms(self, stream_type):
+    self._locations = {name: rl.get_shader_location(self.shader, name) for name in UNIFORM_TYPES}
+
+  def _update_texture_color_filtering(self):
+    for name, value in self.uniforms.items():
+      rl.set_shader_value(self.shader, self._locations[name], np.asarray(value, dtype=np.float32), UNIFORM_TYPES[name])
+
+
+class SeeThrough:
+  """What a sleeping screen shows. The screen still counts as asleep, so waking it works as it always has."""
+
+  def __init__(self):
+    self._settings = DEFAULTS
+    self._settings_time = -np.inf
+    self._window: WideWindow | None = None
+    self._frame_id = -1
+    self._frame_time = -np.inf
+    self._face = [FirstOrderFilter(value, FACE_SMOOTHING, 1 / gui_app.target_fps, initialized=False) for value in TYPICAL_FACE]
+    self.face_seen = False
+    self._failed = False
+
+  def use(self, settings: dict) -> None:
+    self._settings = settings
+    self._settings_time = time.monotonic()
+
+  def ready(self) -> bool:
+    """Whether a sleeping screen has a live picture to show; it goes dark otherwise."""
+    if time.monotonic() - self._settings_time > 1.0:
+      self.use(read_settings())
+    # selfdrived's silence is an emergency that only the awake screen can show; never cover it with a calm road.
+    talking = time.monotonic() - ui_state.sm.recv_time["selfdriveState"] < MAX_SILENCE
+    return self._settings["enabled"] and talking and self.poll()
+
+  def poll(self) -> bool:
+    if self._failed:
+      return False
+    try:
+      if self._window is None:
+        self._window = WideWindow()
+      window = self._window
+      if not window._use_egl or not window._poll_camera():
+        return False
+      if window.client.frame_id != self._frame_id:
+        self._frame_id = window.client.frame_id
+        self._frame_time = time.monotonic()
+      return time.monotonic() - self._frame_time < MAX_FRAME_AGE
+    except Exception:
+      self._fail()
+      return False
+
+  def draw(self, rect: rl.Rectangle, light: float = 1.0) -> None:
+    try:
+      window = self._window
+      frame = window.frame
+      self._track_face()
+      eye = eye_position([f.x for f in self._face], self._settings["distance"] / 100, self._settings["eye"])
+      rows, start, closeness = lines_of_sight(eye, self._settings["shift"], *camera_alignment(), *self._motion_since(window.client.timestamp_sof))
+      window.uniforms = {"row0": rows[0], "row1": rows[1], "row2": rows[2], "start": start, "closeness": closeness,
+                         "frame_size": (frame.width, frame.height), "focal": [WIDE_FOCAL], "light": [light]}
+      window._render_egl(rl.Rectangle(0, 0, frame.width, frame.height), rect)
+    except Exception:
+      self._fail()
+
+  def draw_asleep(self, width: int, height: int) -> bool:
+    """One frame of a sleeping screen. False when it is dark and nothing was drawn."""
+    if not device.sleep_lit:
+      return False
+    rl.begin_drawing()
+    rl.clear_background(rl.BLACK)
+    # At night the camera brightens the road and the backlight stops at 30%, so fade the picture out instead.
+    self.draw(rl.Rectangle(0, 0, width, height), min(max(ui_state.light_sensor, 0.0) / FULL_LIGHT, 1.0))
+    rl.end_drawing()
+    return True
+
+  def _fail(self) -> None:
+    # This runs on the driving UI's own thread: go dark for good rather than take the UI down.
+    cloudlog.exception("see-through screen failed")
+    self._failed = True
+
+  @staticmethod
+  def _motion_since(picture_ns: int) -> tuple[float, float]:
+    """How far to move the picture on, and how far the car turned right, between the camera taking it and the driver seeing it."""
+    sm = ui_state.sm
+    age = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - picture_ns) / 1e9 + SHOWN_LATER
+    turn_rate = sm["modelV2"].orientationRate.z if sm.alive["modelV2"] else []
+    speed = sm["carState"].vEgo if sm.alive["carState"] else 0.0
+    return speed * age * np.interp(speed, SHIFT_FADE_SPEEDS, (1.0, 0.0)), (turn_rate[0] * age if len(turn_rate) else 0.0)
+
+  def _track_face(self) -> None:
+    sm = ui_state.sm
+    state = sm["driverStateV2"]
+    face = state.rightDriverData if sm["driverMonitoringState"].isRHD else state.leftDriverData
+    self.face_seen = sm.alive["driverStateV2"] and face.faceProb > 0.7 and max(face.facePositionStd, default=1.0) < 0.01
+    if self.face_seen:  # otherwise the head is assumed to be where it was
+      for smoothed, value in zip(self._face, face.facePosition, strict=False):
+        smoothed.update(value)
+
+
+see_through = SeeThrough()
+
+
+BAR_HEIGHT = 190
+
+
+class SeeThroughSetup(Widget):
+  """Parked page: the live see-through picture with its settings on top."""
+
+  def __init__(self):
+    super().__init__()
+    self._settings = dict(DEFAULTS)
+    self._switch = self._child(Button("", self._toggle, font_size=50))
+    self._eye = self._child(Button(lambda: tr(EYES[self._settings["eye"]]), self._next_eye, font_size=50))
+    self._closer = self._child(Button("-", lambda: self._move(-1)))
+    self._farther = self._child(Button("+", lambda: self._move(1)))
+    self._recenter = self._child(Button(lambda: tr("Re-center"), lambda: self._save(shift=DEFAULTS["shift"]), font_size=50))
+    self._drag_from: MousePos | None = None
+    self._done = self._child(Button(lambda: tr("Done"), gui_app.pop_widget, button_style=ButtonStyle.PRIMARY))
+    device.add_interactive_timeout_callback(self._close)
+
+  def show_event(self):
+    super().show_event()
+    self._settings = read_settings()
+    device.set_override_interactive_timeout(300)
+    live_params(ui_state.params).put_bool("IsDriverViewEnabled", True, block=True)  # runs the cameras while parked
+
+  def hide_event(self):
+    super().hide_event()
+    device.set_override_interactive_timeout(None)
+    live_params(ui_state.params).put_bool("IsDriverViewEnabled", False, block=True)
+
+  def _close(self):
+    if gui_app.get_active_widget() is self:
+      gui_app.pop_widget()
+
+  def _save(self, **changes):
+    self._settings = {**self._settings, **changes}
+    live_params(ui_state.params).put(PARAM, self._settings)
+
+  def _toggle(self):
+    self._save(enabled=not self._settings["enabled"])
+
+  def _next_eye(self):
+    self._save(eye=(self._settings["eye"] + 2) % 3 - 1)
+
+  def _move(self, step: int):
+    self._save(distance=int(np.clip(self._settings["distance"] + step, *DISTANCE_LIMITS)))
+
+  def _handle_mouse_event(self, mouse_event: MouseEvent) -> None:
+    """Dragging moves the picture with the finger."""
+    pos = mouse_event.pos
+    if mouse_event.left_pressed:
+      self._drag_from = pos if pos.y < self._rect.y + self._rect.height - BAR_HEIGHT else None
+    elif self._drag_from is not None:
+      mm = 1000 * SCREEN_SIZE[0] / self._rect.width
+      right, down = self._settings["shift"]
+      moved = np.clip([right + mm * (pos.x - self._drag_from.x), down + mm * (pos.y - self._drag_from.y)], -SHIFT_LIMIT, SHIFT_LIMIT)
+      self._settings = {**self._settings, "shift": moved.tolist()}
+      self._drag_from = pos
+      if mouse_event.left_released:
+        self._drag_from = None
+        self._save()
+
+  def _render(self, rect: rl.Rectangle):
+    if ui_state.ignition:  # the cameras running for this page keep the car from going onroad
+      self._close()
+      return
+    see_through.use(self._settings)
+    live = see_through.poll()
+    if live:
+      see_through.draw(rect)
+    hint = (tr("camera starting") if not live else tr("Looking for your face") if not see_through.face_seen else
+            tr("Choose one eye, close the other, and drag the picture into line. Too small: tap +. Too big: tap -."))
+    self._band(rl.Rectangle(rect.x, rect.y, rect.width, 110))
+    gui_label(rl.Rectangle(rect.x, rect.y, rect.width, 110), hint, font_size=42, alignment=TextAlignment.CENTER)
+
+    bar = rl.Rectangle(rect.x, rect.y + rect.height - BAR_HEIGHT, rect.width, BAR_HEIGHT)
+    self._band(bar)
+    self._switch.set_text(tr("See-Through: On") if self._settings["enabled"] else tr("See-Through: Off"))
+    x, y = bar.x + 40, bar.y + 30
+    for button, width in ((self._switch, 480), (self._eye, 330), (self._closer, 120), (None, 240), (self._farther, 120),
+                          (self._recenter, 310), (self._done, 260)):
+      cell = rl.Rectangle(x, y, width, 130)
+      if button is None:
+        gui_label(cell, f"{self._settings['distance']} cm", font_size=60, font_weight=FontWeight.BOLD, alignment=TextAlignment.CENTER)
+      else:
+        button.render(cell)
+      x += width + 36
+
+  @staticmethod
+  def _band(rect: rl.Rectangle):
+    rl.draw_rectangle_rec(rect, rl.Color(0, 0, 0, 170))
+
+
+@cache
+def _setup_page() -> SeeThroughSetup:
+  return SeeThroughSetup()
+
+
+def open_setup() -> None:
+  gui_app.push_widget(_setup_page())
