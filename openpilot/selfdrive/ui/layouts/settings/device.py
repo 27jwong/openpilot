@@ -7,7 +7,6 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.starpilot.schema_cache import get_cache
 from openpilot.starpilot.ui.calibration_reset import calibration_reset
-from openpilot.starpilot.ui.see_through import open_setup
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.onroad.cabin_camera_dialog import CabinCameraDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -66,7 +65,6 @@ class DeviceLayout(Widget):
       self._pair_device_btn,
       button_item(lambda: tr("Cabin Camera"), lambda: tr("PREVIEW"), lambda: tr(DESCRIPTIONS['cabin_camera']),
                   callback=lambda: gui_app.push_widget(CabinCameraDialog()), enabled=ui_state.is_offroad),
-      button_item(lambda: tr("See-Through Screen"), lambda: tr("SET UP"), callback=open_setup, enabled=ui_state.is_offroad),
       button_item(lambda: tr("Reset Driver Monitoring"), lambda: tr("RESET"), lambda: tr(DESCRIPTIONS['reset_driver_monitoring']),
                   callback=self._reset_driver_monitoring_prompt, enabled=self._can_reset_driver_monitoring),
       self._reset_calib_btn,

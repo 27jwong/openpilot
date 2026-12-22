@@ -1,4 +1,4 @@
-"""See-through standby: a sleeping comma 3X shows the piece of road it hides from the driver.
+"""See-through standby: a sleeping comma 3 or 3X shows the piece of road it hides from the driver.
 
 Distances are metres in the device frame (x forward, y right, z down) from the middle of the screen.
 """
@@ -12,12 +12,15 @@ import numpy as np
 from openpilot.cereal import log, messaging
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.ui_state import device, live_params, ui_state
 from openpilot.starpilot.schema_cache import get_cache
+from openpilot.starpilot.ui.display_preferences import SCREEN_OFF_MINUTES
+from openpilot.starpilot.ui.feature_settings_state import FeatureRow
 from openpilot.starpilot.ui.raylib import rl
 from openpilot.system.ui.lib.application import FontWeight, MouseEvent, MousePos, TextAlignment, gui_app
 from openpilot.system.ui.lib.multilang import tr
@@ -133,6 +136,11 @@ def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, r
   camera_from_now = camera_from_device @ rot_from_euler(turned)
   start = camera_from_now @ (eye + forward * travel) - camera_from_device @ WIDE_LENS
   return camera_from_now @ ray_from_screen, start, closeness
+
+
+def supported() -> bool:
+  """comma 3 and 3X only. The numbers above are from a 3X; the comma 3 has the same size of screen, the comma 4 is another device."""
+  return HARDWARE.get_device_type() in ("tici", "tizi")
 
 
 def read_settings() -> dict:
@@ -464,4 +472,16 @@ def _setup_page() -> SeeThroughSetup:
 
 
 def open_setup() -> None:
-  gui_app.push_widget(_setup_page())
+  if supported() and ui_state.is_offroad():
+    gui_app.push_widget(_setup_page())
+
+
+def with_settings_row(rows: tuple[FeatureRow, ...]) -> tuple[FeatureRow, ...]:
+  """Custom Display Settings on the comma itself, with See-Through Screen under the screen-off settings it builds on."""
+  if not supported():
+    return rows
+  offroad = ui_state.is_offroad()  # the page's own "parked" only means that settings are open
+  row = FeatureRow(PARAM, "See-Through Screen", "On" if read_settings()["enabled"] else "Off", page=PARAM, available=offroad,
+                   reason="Shows the road behind the screen while it is off" if offroad else "Turn the car off to set this up")
+  after = next((i for i, other in enumerate(rows, 1) if other.key == SCREEN_OFF_MINUTES), len(rows))
+  return rows[:after] + (row,) + rows[after:]

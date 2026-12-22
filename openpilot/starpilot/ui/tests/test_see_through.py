@@ -90,6 +90,58 @@ def test_dragging_moves_the_picture():
   assert page._settings["shift"] == pytest.approx([10, -2.5], abs=0.1)
 
 
+@pytest.fixture
+def display_page(monkeypatch):
+  from openpilot.starpilot.ui import runtime_app
+  from openpilot.starpilot.ui.feature_settings_state import FeatureSettingsState
+  from openpilot.starpilot.ui.presentation import Profile
+  from openpilot.starpilot.ui.settings_state import Destination
+  from openpilot.starpilot.ui.shell import ShellMode
+  state = SimpleNamespace(offroad=True, saved=None, device="tizi")
+  state.pushed = Mock()
+  ui = SimpleNamespace(is_offroad=lambda: state.offroad, params=SimpleNamespace(get=lambda _: state.saved), engaged=False)
+  monkeypatch.setattr(st, "ui_state", ui)
+  monkeypatch.setattr(st, "HARDWARE", SimpleNamespace(get_device_type=lambda: state.device))
+  monkeypatch.setattr(st, "gui_app", SimpleNamespace(push_widget=state.pushed))
+  monkeypatch.setattr(st, "_setup_page", lambda: "set-up page")
+  session = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
+  session.profile, session._mode, session.selected = Profile.LARGE, ShellMode.SETTINGS, Destination.SYSTEM
+  session.display_page, session.display_edit_key, session.display_scroll, session.input = "display", None, 0, Mock()
+  rows = tuple(st.FeatureRow(key, key, "Off") for key in ("ScreenOff", st.SCREEN_OFF_MINUTES, "Last"))
+  session.display_snapshot = lambda: FeatureSettingsState(page="display", rows=rows, parked=True)
+  session.power_snapshot = session.map_snapshot = FeatureSettingsState
+  state.keys = lambda: [row.key for row in session.system_snapshot().rows]
+  state.row = lambda: next(row for row in session.system_snapshot().rows if row.key == st.PARAM)
+  state.tap = lambda row: session._display_ui(runtime_app.FeatureUiAction("open", row))
+  return state
+
+
+def test_settings_row_opens_the_set_up_page(display_page):
+  assert display_page.keys() == ["ScreenOff", st.SCREEN_OFF_MINUTES, st.PARAM, "Last"]
+  assert display_page.row().value == "Off" and display_page.row().available
+  display_page.saved = {"enabled": True}
+  assert display_page.row().value == "On"
+  display_page.tap(display_page.row())
+  display_page.pushed.assert_called_once_with("set-up page")
+
+
+def test_set_up_needs_the_car_off_even_with_settings_open(display_page):
+  parked_row = display_page.row()
+  display_page.offroad = False
+  assert not display_page.row().available
+  for row in (display_page.row(), parked_row):  # also when the car was started between drawing and tapping
+    display_page.tap(row)
+  display_page.pushed.assert_not_called()
+
+
+@pytest.mark.parametrize("device, offered", [("tici", True), ("tizi", True), ("mici", False), ("pc", False)])
+def test_only_on_the_comma_3_and_3x(display_page, device, offered):
+  display_page.device = device
+  assert (st.PARAM in display_page.keys()) == offered
+  st.open_setup()
+  assert display_page.pushed.called == offered
+
+
 def test_eye_is_where_the_driver_sits():
   eye = st.eye_position(st.TYPICAL_FACE, 0.7, 0)
   assert eye[0] < -0.5 and eye[1] < -0.2 and eye[2] < 0  # behind the screen, to its left, above it

@@ -947,8 +947,9 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
                        parent_title="System" if row.key in POWER_KEYS else "Custom Display Settings", editor=True,
                        save_hint="Changes require confirmation" if row.key in POWER_KEYS else state.save_hint)
       if getattr(self, "display_page", "system") == "display":
+        from openpilot.starpilot.ui.see_through import with_settings_row
         return replace(display, title="Custom Display Settings", subtitle="Brightness and screen timing.",
-                       rows=display_rows, parent_title="System")
+                       rows=with_settings_row(display_rows), parent_title="System")
       drive = self.drive_state.snapshot()
       drive_row = FeatureRow("drive_state", "Force Drive State", LABELS[drive["mode"]],
                              source=drive["revision"].encode() if drive["revision"] is not None else None,
@@ -1002,6 +1003,9 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
       if action.row.key == DISPLAY_MASTER and action.row.page == "display":
         self.display_page = "display"
         self.display_scroll = 0
+      elif action.row.key == "SeeThroughScreen":
+        from openpilot.starpilot.ui.see_through import open_setup
+        open_setup()
       elif action.row.available and action.row.presets:
         self.display_edit_key = action.row.key
       else:
