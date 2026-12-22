@@ -6,7 +6,8 @@ const CARDS = {
   display: [
     card("brightness", "Brightness & Timeouts", "bi-brightness-high", ["StarPilotDisplayPreferencesEnabled", "ScreenBrightness",
       "ScreenBrightnessOnroad", "ScreenTimeout", "ScreenTimeoutOnroad"]),
-    card("sleep", "Screen Sleep", "bi-moon-stars", ["TurnOffCommaScreen", "OnroadScreenOffMinutes", "KeepScreenOnGpuLoading"]),
+    card("sleep", "Screen Sleep", "bi-moon-stars", ["TurnOffCommaScreen", "OnroadScreenOffMinutes", "SeeThroughScreen", "SeeThroughScreen:*",
+      "KeepScreenOnGpuLoading"]),
     card("driving", "Driving Screen & Indicators", "bi-window-fullscreen", ["CameraView", "DriverCamera", "HideLeadMarker", "LeadInfo",
       "ShowBrakeStatus", "WheelBrakeLights", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget", "HidePersonalityAlerts"]),
     card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
@@ -59,6 +60,7 @@ const CHILDREN = {
   display: [
     ["StarPilotDisplayPreferencesEnabled", "Off", ["ScreenBrightness", "ScreenBrightnessOnroad", "ScreenTimeout", "ScreenTimeoutOnroad"]],
     ["TurnOffCommaScreen", "Off", ["OnroadScreenOffMinutes"]],
+    ["SeeThroughScreen", "Off", ["SeeThroughScreen:*"]],
     ["HideLeadMarker", "Off", ["LeadInfo"]],
     ["DisableBorderAnimations", "On", ["ReduceBorderAnimations"]],
   ],

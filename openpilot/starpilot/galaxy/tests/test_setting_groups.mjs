@@ -13,6 +13,7 @@ assert.deepEqual(hidden('display', display('On')), [])
 assert.deepEqual(hidden('display', display('Invalid saved choice')), [])
 assert.deepEqual(hidden('power', [row('power:enabled', 'Stock'), row('power:hours', '30')]), ['power:hours'])
 assert.deepEqual(hidden('display', [row('DisableBorderAnimations', 'On'), row('ReduceBorderAnimations')]), ['ReduceBorderAnimations'])
+assert.deepEqual(hidden('display', [row('SeeThroughScreen'), row('SeeThroughScreen:distance', '70')]), ['SeeThroughScreen:distance'])
 assert.deepEqual(hidden('unknown', display('Off')), [])
 assert.deepEqual(hidden(undefined, [{ label: 'SLC', value: 'Off' }]), [])
 

@@ -29,6 +29,7 @@ from openpilot.starpilot.ui.conditional_feature import confirmation_question as 
 from openpilot.starpilot.ui.appearance_owner import AppearanceOwner, BORDER_MOTION, LABELS as APPEARANCE_LABELS
 from openpilot.starpilot.ui.display_owner import AUTO_PREFIX as DISPLAY_AUTO_PREFIX, DisplayOwner, LABELS as DISPLAY_LABELS
 from openpilot.starpilot.ui.sounds_owner import SoundsOwner
+from openpilot.starpilot.ui.see_through_settings import PARAM as SEE_THROUGH, SeeThroughOwner
 from openpilot.starpilot.ui.power_owner import PowerOwner, HOURS, VOLTS, POWER_KEYS, confirm_question as power_question
 from openpilot.starpilot.audio.alert_volume import SPECS as SOUND_SPECS
 from openpilot.starpilot.ui.presentation import Profile
@@ -773,6 +774,10 @@ class SettingsGateway:
     parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
     return DisplayOwner(self.params, parked)
 
+  def _see_through_owner(self, ctx: AuthorityContext, *, live: bool = False,
+                         session_valid: Callable[[], bool] = lambda: True) -> SeeThroughOwner:
+    return SeeThroughOwner(self.params, self._same_vehicle_authority(ctx, live=live, session_valid=session_valid))
+
   def _sentry_owner(self, ctx: AuthorityContext, *, live: bool = False,
                     session_valid: Callable[[], bool] = lambda: True) -> SentryOwner:
     parked = self._same_vehicle_authority(ctx, live=live, session_valid=session_valid)
@@ -898,7 +903,8 @@ class SettingsGateway:
       state = self._display_owner(ctx).snapshot(Profile.COMPACT if HARDWARE.get_device_type() == "mici" else Profile.LARGE)
       appearance = self._appearance_owner(ctx).snapshot(Profile.COMPACT, include_large=True)
       motion = self._appearance_owner(ctx).snapshot(Profile.COMPACT)
-      return replace(state, rows=state.rows + appearance.rows + tuple(row for row in motion.rows if row.key in BORDER_MOTION))
+      return replace(state, rows=state.rows + self._see_through_owner(ctx).rows() + appearance.rows +
+                     tuple(row for row in motion.rows if row.key in BORDER_MOTION))
     if page == "pip":
       return self._pip_owner(ctx).snapshot(include_editor=True)
     if page == "sentry":
@@ -1198,6 +1204,8 @@ class SettingsGateway:
     if intent.page == "display":
       if intent.request.key in APPEARANCE_LABELS or intent.request.key in BORDER_MOTION or intent.request.key == "CameraView":
         return self._appearance_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
+      if intent.request.key.startswith(SEE_THROUGH):
+        return self._see_through_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
       return self._display_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page == "sentry":
       return self._sentry_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)

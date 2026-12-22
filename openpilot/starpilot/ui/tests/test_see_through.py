@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -5,16 +6,18 @@ import numpy as np
 import pytest
 
 import openpilot.selfdrive.ui.ui_state as native
+from openpilot.common.params import Params
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.starpilot.ui import see_through as st
+from openpilot.starpilot.ui import see_through as st, see_through_settings as saved_settings
 from openpilot.starpilot.ui.display_preferences import DisplayPreferences
+from openpilot.starpilot.ui.feature_settings_state import FeatureSettingsRequest, FeatureSettingsState
 from openpilot.system.ui.lib import application
 from openpilot.system.ui.lib.application import MouseEvent, MousePos
 
 FRAME = (1928, 1208)
 WIDE = (0.0002, 0.001, -0.0165)
 ROAD = (0.004, 0.062, 0.01)
-HEIGHT = 1.24
+ROAD_AXES = rot_from_euler(ROAD)  # columns: ahead, right, down
 
 
 def camera_pixel(point):
@@ -26,39 +29,50 @@ def camera_pixel(point):
 
 def drawn_at(eye, spot, shift=(0, 0), travel=0.0, turned=(0.0, 0.0, 0.0)):
   """The wide camera pixel the shader draws at a spot of the screen (metres right and down of its middle)."""
-  rows, start, closeness = st.lines_of_sight(eye, shift, WIDE, ROAD, HEIGHT, travel, turned)
+  rows = st.lines_of_sight(eye, shift, WIDE, ROAD, travel, turned)
   screen = np.array([spot[0] / st.SCREEN_SIZE[0] + 0.5, spot[1] / st.SCREEN_SIZE[1] + 0.5, 1.0])
-  right, down, forward = rows @ screen + max(closeness @ screen, 0.0) * start
+  right, down, forward = rows @ screen
   return np.array(FRAME) / 2 + st.WIDE_FOCAL * np.arctan2(np.hypot(right, down), forward) * np.array([right, down]) / np.hypot(right, down)
 
 
-def behind(eye, spot, distance=None):
-  """The point the eye sees through a spot of the screen: that far ahead, or on the road."""
+def behind(eye, spot, distance=st.SCENE_DISTANCE):
+  """The point the eye sees through a spot of the screen, that far ahead along the road."""
   ray = np.array([0.0, *spot]) - eye
-  road_down = rot_from_euler(ROAD)[:, 2]
-  return eye + ray * ((distance - eye[0]) / ray[0] if distance else (HEIGHT - road_down @ eye) / (road_down @ ray))
+  return eye + ray * distance / (ROAD_AXES[:, 0] @ ray)
 
 
 @pytest.mark.parametrize("face", [st.TYPICAL_FACE, (0.0, 0.01), (0.25, 0.05), (-0.16, -0.05)])
 @pytest.mark.parametrize("spot", [(0, 0), (-0.068, -0.034), (0.068, 0.034)])
-def test_picture_lines_up_with_the_road(face, spot):
+def test_picture_lines_up_with_the_scene(face, spot):
   eye = st.eye_position(face, 0.7, 0)
-  road = behind(eye, spot)
-  if road[0] > 0:  # not above the horizon
-    assert np.allclose(drawn_at(eye, spot), camera_pixel(road), atol=1e-6)
-  for distance in (8.0, 1000.0):
+  assert np.allclose(drawn_at(eye, spot), camera_pixel(behind(eye, spot)), atol=1e-6)
+  for distance in (10.0, 1000.0):
     assert np.linalg.norm(drawn_at(eye, spot) - camera_pixel(behind(eye, spot, distance))) < st.WIDE_FOCAL * np.radians(1.0)
 
 
 @pytest.mark.parametrize("turned", [(0, 0, 0), (0, 0, 0.03), (0, 0, -0.03), (0, 0.02, 0), (0, -0.02, 0), (0.02, 0, 0), (0.01, -0.01, 0.02)])
 def test_an_old_picture_is_moved_with_the_car(turned):
   eye = st.eye_position(st.TYPICAL_FACE, 0.7, 0)
-  road = behind(eye, (0, 0))
-  ahead = road + rot_from_euler(ROAD)[:, 0] * 1.5
-  # The same bit of road from where the car was: farther ahead, right of a car that has since turned right, above one that has since tipped up.
+  ahead = behind(eye, (0, 0)) + ROAD_AXES[:, 0] * 1.5
+  # The same thing from where the car was: farther ahead, right of a car that has since turned right, above one that has since tipped up.
   before = ahead + np.cross(turned, ahead)
   assert np.linalg.norm(drawn_at(eye, (0, 0), travel=1.5, turned=turned) - camera_pixel(before)) < 1.0
-  assert np.linalg.norm(drawn_at(eye, (0, 0)) - camera_pixel(before)) > 10.0
+  assert np.linalg.norm(drawn_at(eye, (0, 0)) - camera_pixel(before)) > 4.0
+
+
+@pytest.mark.parametrize("ahead, right", [(8, 3.5), (12, 5), (20, 8)])
+@pytest.mark.parametrize("speed", [0, 15, 22])
+def test_upright_things_stay_upright_at_speed(ahead, right, speed):
+  """Drawn as flat road, they leaned by up to 30 degrees."""
+  eye = st.eye_position(st.TYPICAL_FACE, 0.7, 0)
+  travel = speed * 0.1
+  post = ROAD_AXES @ [[ahead + travel] * 2, [right] * 2, [-0.6, 0.8]]
+  (top, bottom), spots = (camera_pixel(end) for end in post.T), np.linspace(-0.2, 0.2, 801)
+  found = []
+  for down in (-0.034, 0.034):  # where the picture of the post crosses the top and the bottom of the screen
+    x, y = np.array([drawn_at(eye, (spot, down), travel=travel) for spot in spots]).T
+    found.append(spots[np.argmin(np.abs(x - (top[0] + (y - top[1]) * (bottom[0] - top[0]) / (bottom[1] - top[1]))))])
+  assert abs(np.degrees(np.arctan2(found[1] - found[0], 0.068))) < 4
 
 
 def test_a_shorter_distance_draws_things_smaller():
@@ -93,7 +107,6 @@ def test_dragging_moves_the_picture():
 @pytest.fixture
 def display_page(monkeypatch):
   from openpilot.starpilot.ui import runtime_app
-  from openpilot.starpilot.ui.feature_settings_state import FeatureSettingsState
   from openpilot.starpilot.ui.presentation import Profile
   from openpilot.starpilot.ui.settings_state import Destination
   from openpilot.starpilot.ui.shell import ShellMode
@@ -101,7 +114,7 @@ def display_page(monkeypatch):
   state.pushed = Mock()
   ui = SimpleNamespace(is_offroad=lambda: state.offroad, params=SimpleNamespace(get=lambda _: state.saved), engaged=False)
   monkeypatch.setattr(st, "ui_state", ui)
-  monkeypatch.setattr(st, "HARDWARE", SimpleNamespace(get_device_type=lambda: state.device))
+  monkeypatch.setattr(saved_settings, "HARDWARE", SimpleNamespace(get_device_type=lambda: state.device))
   monkeypatch.setattr(st, "gui_app", SimpleNamespace(push_widget=state.pushed))
   monkeypatch.setattr(st, "_setup_page", lambda: "set-up page")
   session = runtime_app.StarShellSession.__new__(runtime_app.StarShellSession)
@@ -140,6 +153,87 @@ def test_only_on_the_comma_3_and_3x(display_page, device, offered):
   assert (st.PARAM in display_page.keys()) == offered
   st.open_setup()
   assert display_page.pushed.called == offered
+
+
+class SavedSettings:
+  """Params as far as these settings use them: what is put comes back as JSON would."""
+
+  def __init__(self, saved=None):
+    self.saved = saved
+
+  def get(self, _):
+    return self.saved
+
+  def put(self, _, value, block=False):
+    self.saved = json.loads(json.dumps(value))
+
+
+@pytest.fixture
+def galaxy(monkeypatch, tmp_path):
+  """Galaxy's own preview-and-confirm path, on a comma 3X."""
+  from openpilot.starpilot.galaxy import settings as galaxy_settings
+  monkeypatch.setattr(saved_settings, "HARDWARE", SimpleNamespace(get_device_type=lambda: "tizi"))
+  params = Params(str(tmp_path))
+  params.put(st.PARAM, {"enabled": True, "distance": 70, "eye": 0, "shift": [40.15, 60.0]}, block=True)
+  context = SimpleNamespace(sample=lambda: galaxy_settings.AuthorityContext(True, None, None))
+  gateway = galaxy_settings.SettingsGateway(params, context)
+  empty = SimpleNamespace(snapshot=lambda *_, **__: FeatureSettingsState(page="display"))
+  gateway._display_owner = gateway._appearance_owner = lambda *_, **__: empty
+
+  def save(label, value):
+    page = gateway.page("display", "session", b"1")
+    index = next(i for i, row in enumerate(page["rows"]) if row["label"] == label)
+    intent = gateway.preview(page["view"], index, 0, "session", b"1", value=value)
+    return gateway.confirm(intent["intent"], "session", b"1")
+
+  def rows():
+    return {row["label"]: row["value"] for row in gateway.page("display", "session", b"1")["rows"]}
+  return SimpleNamespace(params=params, save=save, rows=rows, error=galaxy_settings.SettingsChanged)
+
+
+def test_galaxy_shows_and_saves_the_same_settings(galaxy):
+  assert galaxy.rows() == {"See-Through Screen": "On", "See-Through Eye Distance": "70", "See-Through Lined Up For": "Both Eyes",
+                           "See-Through Move Right": "40", "See-Through Move Down": "60"}
+  for label, value in (("See-Through Screen", "Off"), ("See-Through Eye Distance", 82), ("See-Through Lined Up For", "Right Eye"),
+                       ("See-Through Move Down", -12)):
+    assert galaxy.save(label, value)
+  assert galaxy.params.get(st.PARAM) == {"enabled": False, "distance": 82, "eye": 1, "shift": [40.15, -12.0]}  # what was not touched is kept exactly
+  for label, value in (("See-Through Eye Distance", 121), ("See-Through Move Right", -101), ("See-Through Lined Up For", "Third Eye")):
+    with pytest.raises(galaxy.error):
+      galaxy.save(label, value)
+
+
+def test_galaxy_does_not_overwrite_a_newer_change(galaxy):
+  owner = saved_settings.SeeThroughOwner(galaxy.params, lambda: True)
+  shown = owner.rows()[0]
+  galaxy.params.put(st.PARAM, {"enabled": True, "shift": [1.0, 2.0]}, block=True)  # dragged on the comma in the meantime
+  assert not owner.apply(FeatureSettingsRequest(shown.key, shown.source, "Off"))
+  assert galaxy.params.get(st.PARAM) == {"enabled": True, "shift": [1.0, 2.0]}
+
+
+@pytest.mark.parametrize("device, offered", [("tici", True), ("tizi", True), ("mici", False)])
+def test_galaxy_offers_it_only_on_the_comma_3_and_3x(monkeypatch, device, offered):
+  monkeypatch.setattr(saved_settings, "HARDWARE", SimpleNamespace(get_device_type=lambda: device))
+  owner = saved_settings.SeeThroughOwner(params := SavedSettings(), lambda: True)
+  assert bool(owner.rows()) == offered
+  request = FeatureSettingsRequest(st.PARAM, saved_settings._source(st.read_settings(params)), "On")
+  assert owner.apply(request) == offered and bool(params.saved) == offered
+
+
+def test_set_up_page_follows_galaxy(monkeypatch):
+  monkeypatch.setattr(st, "ui_state", SimpleNamespace(params=SavedSettings({"distance": 70}), ignition=False))
+  monkeypatch.setattr(st.time, "monotonic", lambda: now)
+  monkeypatch.setattr(st, "see_through", Mock(poll=Mock(side_effect=InterruptedError)))
+  page = st.SeeThroughSetup.__new__(st.SeeThroughSetup)
+  page._drag_from, now = None, 10.0
+  page._read()
+  st.ui_state.params.saved = {"distance": 90}
+  now = 10.6
+  with pytest.raises(InterruptedError):  # far enough: the rest only draws
+    page._render(Mock())
+  assert page._settings["distance"] == 90
+  page._save(eye=1)
+  assert st.ui_state.params.saved["distance"] == 90 and st.ui_state.params.saved["eye"] == 1
 
 
 def test_eye_is_where_the_driver_sits():
@@ -244,7 +338,7 @@ def test_a_broken_picture_goes_dark_for_good(monkeypatch):
 
 def test_a_failed_picture_gives_the_screen_back(monkeypatch):
   monkeypatch.setattr(st, "rl", rl := Mock())
-  monkeypatch.setattr(st, "camera_alignment", lambda: ([0.0, 0.0, 0.0], ROAD, HEIGHT))
+  monkeypatch.setattr(st, "camera_alignment", lambda: ([0.0, 0.0, 0.0], ROAD))
   monkeypatch.setattr(st.time, "CLOCK_BOOTTIME", 7, raising=False)
   monkeypatch.setattr(st.time, "clock_gettime", lambda _: 2.0, raising=False)
   view = st.SeeThrough()

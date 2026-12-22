@@ -12,7 +12,6 @@ import numpy as np
 from openpilot.cereal import log, messaging
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
-from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
@@ -22,18 +21,12 @@ from openpilot.starpilot.schema_cache import get_cache
 from openpilot.starpilot.ui.display_preferences import SCREEN_OFF_MINUTES
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow
 from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.see_through_settings import DEFAULTS, DISTANCE_LIMITS, EYES, PARAM, SHIFT_LIMIT, read_settings, supported
 from openpilot.system.ui.lib.application import FontWeight, MouseEvent, MousePos, TextAlignment, gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
 from openpilot.system.ui.widgets.label import gui_label
-
-PARAM = "SeeThroughScreen"
-# distance: eyes to screen in cm; eye: -1 left, 0 between, 1 right; shift: how far the picture was dragged right and down in mm
-DEFAULTS = {"enabled": False, "distance": 70, "eye": 0, "shift": (0.0, 0.0)}
-DISTANCE_LIMITS = (40, 120)
-SHIFT_LIMIT = 100
-EYES = {-1: "Left Eye", 0: "Both Eyes", 1: "Right Eye"}
 
 # comma 3X, measured from photos of the device (about 2 mm)
 SCREEN_SIZE = (0.137, 0.068)
@@ -44,11 +37,13 @@ FACE_SCALE = np.array([1928, 1208]) / 598.0  # facePosition to slope, as in self
 EASE = 0.02  # seconds over which the picture follows each new face position
 EYES_ABOVE_FACE = 0.035  # the tracked point is about the nose tip
 HALF_EYE_SPACING = 0.0315
-CAMERA_HEIGHT = 1.22  # until calibrated
+# Everything is drawn as if it stood this far ahead. Treating the lower part as flat road instead made poles and trees lean, by about
+# 20 degrees at 30 mph, and lined recorded pictures up a little worse (typically 6.0 mm off instead of 4.8, at 7-45 mph).
+SCENE_DISTANCE = 18.0  # metres, the best fit for those pictures
 TYPICAL_FACE = (0.164, -0.049)  # a left-hand-drive driver, until a face has been seen
 MAX_FRAME_AGE = 0.5  # seconds
 MAX_SILENCE = 1.0  # seconds without selfdriveState
-# Moving the picture on with the car suits the road but misplaces traffic keeping pace; by the upper speed it no longer helps the road.
+# Moving the picture on with the car suits what stands still but misplaces traffic keeping pace; by the upper speed it no longer helps.
 SHIFT_FADE_SPEEDS = (22.0, 27.0)  # m/s
 SHOWN_LATER = 0.035  # seconds from drawing to the middle of the picture's time on screen (estimated)
 PICTURE_TAKEN = 0.008  # seconds from a camera's start of frame to the lines that matter here, matched to the gyro
@@ -66,8 +61,6 @@ SHADER = """
   uniform vec3 row0;
   uniform vec3 row1;
   uniform vec3 row2;
-  uniform vec3 start;
-  uniform vec3 closeness;
   uniform vec2 frame_size;
   uniform float focal;
   uniform float light;
@@ -98,7 +91,6 @@ SHADER = """
   void main() {
     vec3 screen = vec3(fragTexCoord, 1.0);
     vec3 ray = vec3(dot(row0, screen), dot(row1, screen), dot(row2, screen));
-    ray += max(dot(closeness, screen), 0.0) * start;  // the road; above the horizon everything is far away
     float off_axis = max(length(ray.xy), 1e-6);
     vec2 pixel = 0.5 * frame_size + focal * atan(off_axis, ray.z) / off_axis * ray.xy;
     fragColor = vec4(light * like_outside(smooth_sample(pixel)), 1.0);
@@ -107,7 +99,7 @@ SHADER = """
 
 
 UNIFORM_TYPES = {
-  **dict.fromkeys(("row0", "row1", "row2", "start", "closeness"), rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3),
+  **dict.fromkeys(("row0", "row1", "row2"), rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3),
   "frame_size": rl.ShaderUniformDataType.SHADER_UNIFORM_VEC2,
   **dict.fromkeys(("focal", "light"), rl.ShaderUniformDataType.SHADER_UNIFORM_FLOAT),
 }
@@ -121,30 +113,20 @@ def eye_position(face, distance: float, eye: int) -> np.ndarray:
   return offset + distance * ray / np.linalg.norm(ray)
 
 
-def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, road_height: float, travel: float = 0.0, turned=(0.0, 0.0, 0.0)):
-  """The shader's rows, start and closeness: what the eye sees through each spot of the screen, as seen by the wide camera.
+def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, travel: float = 0.0, turned=(0.0, 0.0, 0.0)) -> np.ndarray:
+  """The shader's rows: what the eye sees through each spot of the screen, as seen by the wide camera.
 
   The camera's picture is from before the car went `travel` metres and `turned` (radians: rolled right, nose up, to the right).
   """
   (width, height), (right, down) = SCREEN_SIZE, np.asarray(shift) / 1000
   ray_from_screen = np.array([[0.0, 0.0, 0.0], [width, 0.0, -width / 2 - right], [0.0, height, -height / 2 - down]])
   ray_from_screen[:, 2] -= eye
-  device_from_road = rot_from_euler(road_euler)
-  forward, road_down = device_from_road[:, 0], device_from_road[:, 2]
-  closeness = road_down @ ray_from_screen / (road_height - road_down @ eye)  # 1 / how many rays it takes to reach the road
+  forward = rot_from_euler(road_euler)[:, 0]
+  closeness = forward @ ray_from_screen / SCENE_DISTANCE  # 1 / how many rays it takes to get there
   camera_from_device = view_frame_from_device_frame @ rot_from_euler(wide_from_device_euler)
   camera_from_now = camera_from_device @ rot_from_euler(turned)
   start = camera_from_now @ (eye + forward * travel) - camera_from_device @ WIDE_LENS
-  return camera_from_now @ ray_from_screen, start, closeness
-
-
-def supported() -> bool:
-  """comma 3 and 3X only. The numbers above are from a 3X; the comma 3 has the same size of screen, the comma 4 is another device."""
-  return HARDWARE.get_device_type() in ("tici", "tizi")
-
-
-def read_settings() -> dict:
-  return {**DEFAULTS, **(ui_state.params.get(PARAM) or {})}
+  return camera_from_now @ ray_from_screen + np.outer(start, closeness)
 
 
 @cache
@@ -154,14 +136,13 @@ def saved_calibration():
   return messaging.log_from_bytes(saved, log.Event).extrinsicsCalibration if saved else None
 
 
-def camera_alignment() -> tuple[list[float], list[float], float]:
+def camera_alignment() -> tuple[list[float], list[float]]:
   calibration = ui_state.sm["extrinsicsCalibration"]
   if len(calibration.wideFromDeviceEuler) != 3:
     calibration = saved_calibration()
   if calibration is None or len(calibration.wideFromDeviceEuler) != 3 or len(calibration.rpyCalib) != 3:
-    return [0.0] * 3, [0.0] * 3, CAMERA_HEIGHT
-  height = calibration.height[0] if len(calibration.height) else CAMERA_HEIGHT
-  return list(calibration.wideFromDeviceEuler), list(calibration.rpyCalib), height
+    return [0.0] * 3, [0.0] * 3
+  return list(calibration.wideFromDeviceEuler), list(calibration.rpyCalib)
 
 
 class WideWindow(CameraView):
@@ -272,7 +253,7 @@ class SeeThrough:
   def ready(self) -> bool:
     """Whether a sleeping screen has a live picture to show; it goes dark otherwise."""
     if time.monotonic() - self._settings_time > 1.0:
-      self.use(read_settings())
+      self.use(read_settings(ui_state.params))
     # selfdrived's silence is an emergency that only the awake screen can show; never cover it with a calm road.
     talking = time.monotonic() - ui_state.sm.recv_time["selfdriveState"] < MAX_SILENCE
     return self._settings["enabled"] and talking and self.poll()
@@ -306,8 +287,8 @@ class SeeThrough:
       shown = time.clock_gettime(time.CLOCK_BOOTTIME) + SHOWN_LATER
       eye = eye_position(self._head.at(shown), self._settings["distance"] / 100, self._settings["eye"])
       motion = self._motion(window.client.timestamp_sof / 1e9 + PICTURE_TAKEN, shown)
-      rows, start, closeness = lines_of_sight(eye, self._settings["shift"], *camera_alignment(), *motion)
-      window.uniforms = {"row0": rows[0], "row1": rows[1], "row2": rows[2], "start": start, "closeness": closeness,
+      rows = lines_of_sight(eye, self._settings["shift"], *camera_alignment(), *motion)
+      window.uniforms = {"row0": rows[0], "row1": rows[1], "row2": rows[2],
                          "frame_size": (frame.width, frame.height), "focal": [WIDE_FOCAL], "light": [light]}
       width, height = PICTURE_SIZE
       rl.begin_texture_mode(self._small)
@@ -382,7 +363,7 @@ class SeeThroughSetup(Widget):
 
   def __init__(self):
     super().__init__()
-    self._settings = dict(DEFAULTS)
+    self._settings, self._read_time = dict(DEFAULTS), 0.0
     self._switch = self._child(Button("", self._toggle, font_size=50))
     self._eye = self._child(Button(lambda: tr(EYES[self._settings["eye"]]), self._next_eye, font_size=50))
     self._closer = self._child(Button("-", lambda: self._move(-1)))
@@ -394,7 +375,7 @@ class SeeThroughSetup(Widget):
 
   def show_event(self):
     super().show_event()
-    self._settings = read_settings()
+    self._read()
     device.set_override_interactive_timeout(300)
     live_params(ui_state.params).put_bool("IsDriverViewEnabled", True, block=True)  # runs the cameras while parked
 
@@ -407,8 +388,11 @@ class SeeThroughSetup(Widget):
     if gui_app.get_active_widget() is self:
       gui_app.pop_widget()
 
+  def _read(self):
+    self._settings, self._read_time = read_settings(ui_state.params), time.monotonic()
+
   def _save(self, **changes):
-    self._settings = {**self._settings, **changes}
+    self._settings, self._read_time = {**self._settings, **changes}, time.monotonic()
     live_params(ui_state.params).put(PARAM, self._settings)
 
   def _toggle(self):
@@ -439,6 +423,8 @@ class SeeThroughSetup(Widget):
     if ui_state.ignition:  # the cameras running for this page keep the car from going onroad
       self._close()
       return
+    if self._drag_from is None and time.monotonic() - self._read_time > 0.5:
+      self._read()  # Galaxy may have changed something
     see_through.use(self._settings)
     live = see_through.poll()
     if live:
@@ -481,7 +467,7 @@ def with_settings_row(rows: tuple[FeatureRow, ...]) -> tuple[FeatureRow, ...]:
   if not supported():
     return rows
   offroad = ui_state.is_offroad()  # the page's own "parked" only means that settings are open
-  row = FeatureRow(PARAM, "See-Through Screen", "On" if read_settings()["enabled"] else "Off", page=PARAM, available=offroad,
+  row = FeatureRow(PARAM, "See-Through Screen", "On" if read_settings(ui_state.params)["enabled"] else "Off", page=PARAM, available=offroad,
                    reason="Shows the road behind the screen while it is off" if offroad else "Turn the car off to set this up")
   after = next((i for i, other in enumerate(rows, 1) if other.key == SCREEN_OFF_MINUTES), len(rows))
   return rows[:after] + (row,) + rows[after:]
