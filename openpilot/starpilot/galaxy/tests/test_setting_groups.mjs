@@ -17,6 +17,12 @@ assert.deepEqual(hidden('display', [row('SeeThroughScreen'), row('SeeThroughScre
 assert.deepEqual(hidden('unknown', display('Off')), [])
 assert.deepEqual(hidden(undefined, [{ label: 'SLC', value: 'Off' }]), [])
 
+// Without automatic sleep there is nothing for the wake conditions to wake.
+const sleep = value => [row('TurnOffCommaScreen', value), row('ScreenWakeTurnSignal'), row('KeepScreenOnGpuLoading'), row('ScreenWakeSpeed', '0')]
+assert.deepEqual(hidden('display', sleep('Off')), ['ScreenWakeTurnSignal', 'ScreenWakeSpeed'])
+assert.deepEqual(hidden('display', sleep('On')), [])
+assert.deepEqual(cards('display', sleep('On')), [['Screen Sleep', ['TurnOffCommaScreen', 'ScreenWakeTurnSignal', 'ScreenWakeSpeed', 'KeepScreenOnGpuLoading']]])
+
 // Speed limit sources stay, and unnamed offset rows follow the offsets.
 const offsets = [row('', 'Fixed speed ranges', { label: 'Offset policy', available: false }), row('slc:offset:1', '0', { reason: 'Adds.' }),
   row('', 'Zero offset', { label: '99 mph and above', available: false })]

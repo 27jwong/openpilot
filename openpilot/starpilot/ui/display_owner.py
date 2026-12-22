@@ -5,8 +5,9 @@ from dataclasses import replace
 import math
 
 from openpilot.starpilot.ui.display_preferences import (
-  AUTO, GPU_LOADING, BRIGHTNESS, CUSTOM_KEYS, DISPLAY_SWITCHES, KEYS, MASTER, MAX_SCREEN_OFF_MINUTES, RETAIN_CAMERA_SATURATION,
-  SCREEN_OFF, SCREEN_OFF_DESCRIPTION, SCREEN_OFF_MINUTES, default_value, read_choice,
+  AMOUNTS, AUTO, GPU_LOADING, BRIGHTNESS, CUSTOM_KEYS, DISPLAY_SWITCHES, KEYS, MASTER, RETAIN_CAMERA_SATURATION,
+  SCREEN_OFF, SCREEN_OFF_DESCRIPTION, SCREEN_OFF_MINUTES, WAKE_CONFIDENCE, WAKE_KEYS, WAKE_PEDALS, WAKE_SPEED, WAKE_STEERING,
+  WAKE_TURN_SIGNAL, default_value, read_choice,
 )
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
 from openpilot.starpilot.ui.presentation import Profile
@@ -20,11 +21,23 @@ LABELS = {
   "ScreenTimeoutOnroad": "Driving Interaction Timeout",
   SCREEN_OFF: "Turn Off Comma Screen",
   SCREEN_OFF_MINUTES: "On-Road Screen Off Timer",
+  WAKE_STEERING: "Wake on Steering Override",
+  WAKE_PEDALS: "Wake on Pedal Override",
+  WAKE_TURN_SIGNAL: "Wake on Turn Signal",
+  WAKE_CONFIDENCE: "Wake Below Model Confidence",
+  WAKE_SPEED: "Wake Below Speed",
   GPU_LOADING: "Keep Screen On While eGPU Loads",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
 }
+WAKE_REASONS = {
+  WAKE_STEERING: "When you steer while openpilot is steering.",
+  WAKE_PEDALS: "Gas or brake while openpilot or cruise controls speed.",
+  WAKE_TURN_SIGNAL: "While a turn signal is on.",
+  WAKE_CONFIDENCE: "While the confidence ball is below this: yellow is under 50%, red under 20%. 0% is off.",
+  WAKE_SPEED: "While you drive slower than this. 0 is off.",
+}
 AUTO_PREFIX = "display:auto:"
-INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
+INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, *WAKE_KEYS, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 BRIGHTNESS_CHOICES = ("Auto",) + tuple(f"{number}%" for number in range(5, 101))
 TIMEOUT_CHOICES = tuple(f"{number} s" for number in range(5, 61, 5))
 
@@ -53,6 +66,8 @@ class DisplayOwner:
     parked = self.parked()
     saved = {key: read_choice(self.params, key, large=large) for key in KEYS}
     master = saved[MASTER]
+    units = {**dict.fromkeys((*BRIGHTNESS, WAKE_CONFIDENCE), "%"), SCREEN_OFF_MINUTES: "min",
+             WAKE_SPEED: "km/h" if self.params.get_bool("IsMetric") else "mph"}
     rows = []
     for key in KEYS:
       if key == GPU_LOADING and not self.gpu_capable:
@@ -71,6 +86,8 @@ class DisplayOwner:
                   "Keep the driving screen awake while an eGPU model loads. Manual Screen Off still takes priority.")
       elif key == SCREEN_OFF_MINUTES:
         reason = "Requires Turn Off Comma Screen. 0 min uses the existing Driving Interaction Timeout."
+      elif key in WAKE_REASONS:
+        reason = WAKE_REASONS[key] if saved[SCREEN_OFF].value == 1 else "Requires Turn Off Comma Screen."
       elif key == RETAIN_CAMERA_SATURATION:
         reason = "Keeps the road camera at full color even when disengaged."
       elif key != MASTER and master.value != 1:
@@ -80,19 +97,19 @@ class DisplayOwner:
       else:
         reason = ""
       boolean = key in DISPLAY_SWITCHES
-      repair = "Off" if boolean else "0 min" if key == SCREEN_OFF_MINUTES else "Auto" if key in BRIGHTNESS else "30 s" if key == "ScreenTimeout" else \
-        "10 s" if large else "5 s"
+      repair = "Off" if boolean else "0 min" if key == SCREEN_OFF_MINUTES else "0" if key in AMOUNTS else "Auto" if key in BRIGHTNESS else \
+        "30 s" if key == "ScreenTimeout" else "10 s" if large else "5 s"
       dependencies = (() if key in INDEPENDENT else tuple((name, saved[name].raw) for name in CUSTOM_KEYS) if key == MASTER else
                       ((MASTER, master.raw),))
-      editable = parked and choice.readable and (boolean or key == SCREEN_OFF_MINUTES or master.valid and master.value == 1 or not valid)
+      editable = parked and choice.readable and (boolean or key in AMOUNTS or master.valid and master.value == 1 or not valid)
       numeric = valid and not boolean and choice.value != AUTO
       rows.append(FeatureRow(key, LABELS[key], value, source=choice.raw,
                              choices=("Off", "On") if boolean else
                                      (("Auto",) if numeric else BRIGHTNESS_CHOICES) if key in BRIGHTNESS else (),
-                             step=(1.0 if key in (*BRIGHTNESS, SCREEN_OFF_MINUTES) else 5.0) if valid and not boolean else 0.0,
-                             minimum=0.0 if key == SCREEN_OFF_MINUTES else 5.0,
-                             maximum=MAX_SCREEN_OFF_MINUTES if key == SCREEN_OFF_MINUTES else 100.0 if key in BRIGHTNESS else 60.0,
-                             unit=("%" if key in BRIGHTNESS else "min" if key == SCREEN_OFF_MINUTES else "s") if valid and not boolean else "",
+                             step=(AMOUNTS[key][0] if key in AMOUNTS else 1.0 if key in BRIGHTNESS else 5.0) if valid and not boolean else 0.0,
+                             minimum=0.0 if key in AMOUNTS else 5.0,
+                             maximum=AMOUNTS[key][1] if key in AMOUNTS else 100.0 if key in BRIGHTNESS else 60.0,
+                             unit=units.get(key, "s") if valid and not boolean else "",
                              available=editable, reason=reason,
                              repair_value=repair if not valid and choice.readable else "",
                              dependencies=dependencies))
@@ -127,12 +144,13 @@ class DisplayOwner:
         if not math.isfinite(number) or not number.is_integer() or not 5 <= number <= 100:
           return False
         desired = int(number)
-    elif key == SCREEN_OFF_MINUTES:
+    elif key in AMOUNTS:
       try:
         number = float(request.value.removesuffix(" min"))
       except ValueError:
         return False
-      if not number.is_integer() or not 0 <= number <= MAX_SCREEN_OFF_MINUTES:
+      step, maximum = AMOUNTS[key]
+      if not number.is_integer() or number % step or not 0 <= number <= maximum:
         return False
       desired = int(number)
     else:

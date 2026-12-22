@@ -12,11 +12,11 @@ import unittest
 from openpilot.common.params import Params
 from openpilot.starpilot.ui import display_compact
 from openpilot.starpilot.ui.display_owner import DisplayOwner
-from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, read_choice, read_preferences
+from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, WAKE_KEYS, read_choice, read_preferences
 from openpilot.starpilot.ui.feature_settings_state import (
   FEATURE_CONTROL_LEFT, FEATURE_CONTROL_RIGHT, FEATURE_ROW_HEIGHT, FEATURE_VISIBLE_ROWS,
   FeatureInput, FeatureSettingsRequest, feature_page_rows, feature_row_top, row_change,
-  FeatureSettingsState, FeatureUiAction, feature_action_rects, value_buttons, value_done_rect,
+  FeatureSettingsState, FeatureUiAction, feature_action_rects, value_buttons, value_done_rect, value_text,
 )
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.starpilot.ui.settings_state import Destination, SettingsAction, SettingsActionKind, SettingsInput, SettingsState, tile_rects
@@ -86,7 +86,7 @@ class DisplaySettingsTests(unittest.TestCase):
           submenu = session.system_snapshot()
           self.assertEqual(tuple(row.key for row in submenu.rows), (MASTER, "ScreenBrightness", "ScreenBrightnessOnroad",
                                                                    "ScreenTimeout", "ScreenTimeoutOnroad", SCREEN_OFF, "OnroadScreenOffMinutes",
-                                                                   RETAIN_CAMERA_SATURATION))
+                                                                   *WAKE_KEYS, RETAIN_CAMERA_SATURATION))
           self.assertEqual(submenu.rows[1].source, self.row("ScreenBrightness").source)
           self.assertEqual(submenu.rows[1].dependencies, self.row("ScreenBrightness").dependencies)
           session._display_ui(FeatureUiAction("back"))
@@ -154,10 +154,10 @@ class DisplaySettingsTests(unittest.TestCase):
         inputs.release(800, y, root)
         submenu = session.system_snapshot()
         self.assertEqual(submenu.page, "display")
-        self.assertEqual(len(submenu.rows), 8)
+        self.assertEqual(len(submenu.rows), 13)
         self.assertEqual(submenu.rows[0].key, MASTER)
         self.assertTrue(all(not row.available for row in submenu.rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", *WAKE_KEYS, RETAIN_CAMERA_SATURATION)))
         self.assertTrue(submenu.rows[-1].available)
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         session._emit(ShellRequest("settings", SettingsAction(SettingsActionKind.CLOSE)))
@@ -179,7 +179,7 @@ class DisplaySettingsTests(unittest.TestCase):
         self.assertEqual(session.system_snapshot().page, "display")
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         self.assertTrue(all(not row.available for row in session.system_snapshot().rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", *WAKE_KEYS, RETAIN_CAMERA_SATURATION)))
         session._display_ui(FeatureUiAction("back"))
         self.parked = False
         root = session.system_snapshot()
@@ -246,7 +246,7 @@ class DisplaySettingsTests(unittest.TestCase):
     self.params.put_bool(MASTER, True, block=True)
     steps = {"ScreenBrightness": ("25", "26"), "ScreenBrightnessOnroad": ("25", "26"),
              "ScreenTimeout": ("15", "20"), "ScreenTimeoutOnroad": ("15", "20"),
-             "OnroadScreenOffMinutes": ("5", "6"),
+             "OnroadScreenOffMinutes": ("5", "6"), "ScreenWakeConfidence": ("20", "25"), "ScreenWakeSpeed": ("25", "30"),
              HOURS: ("6 h", "7 h"), VOLTS: ("12.0 V", "12.1 V")}
     self.assertEqual(set(SYSTEM_PRESETS), set(steps))
     def fake_dialog(_question, _button, callback):
@@ -379,6 +379,43 @@ class DisplaySettingsTests(unittest.TestCase):
     self.assertFalse(prefs.enabled)
     self.assertFalse(prefs.turn_off_screen)
     self.assertEqual(prefs.screen_off_minutes, 3)
+
+  def test_wake_conditions_are_off_by_default_and_independent_of_custom_display(self):
+    self.assertFalse(read_preferences(self.params, large=True).wakes)
+    for key, field in (("ScreenWakeSteering", "wake_steering"), ("ScreenWakePedals", "wake_pedals"), ("ScreenWakeTurnSignal", "wake_turn_signal")):
+      row = self.row(key)
+      self.assertEqual((row.value, row.default_value, row.choices, row.available), ("Off", "Off", ("Off", "On"), True))
+      self.assertTrue(self.owner.apply(self.request(key)))
+      self.assertTrue(getattr(read_preferences(self.params, large=False), field))
+      Path(self.params.get_param_path(key)).write_bytes(b"2")
+      self.assertFalse(getattr(read_preferences(self.params, large=False), field))
+      self.assertEqual(self.row(key).repair_value, "Off")
+    for key, field, maximum, unit in (("ScreenWakeConfidence", "wake_confidence", 95, "%"), ("ScreenWakeSpeed", "wake_speed", 120, "mph")):
+      row = self.row(key)
+      self.assertEqual((row.value, row.default_value, row.minimum, row.maximum, row.step, row.unit), ("0", "0", 0, maximum, 5, unit))
+      for invalid in ("-5", "7", str(maximum + 5), "2.5", "nan", "inf", "On"):
+        self.assertFalse(self.owner.apply(FeatureSettingsRequest(key, row.source, invalid)))
+      self.assertTrue(self.owner.apply(FeatureSettingsRequest(key, row.source, "25.0")))  # Galaxy sends decimals.
+      self.assertEqual(getattr(read_preferences(self.params, large=True), field), 25)
+      Path(self.params.get_param_path(key)).write_bytes(b"7")
+      self.assertEqual(getattr(read_preferences(self.params, large=True), field), 0)
+      self.assertTrue(self.owner.apply(self.request(key)))
+      self.assertEqual(self.row(key).value, "0")
+    self.assertFalse(read_preferences(self.params, large=True).enabled)
+
+  def test_wake_rows_name_the_switch_they_need_and_the_drivers_speed_unit(self):
+    self.assertTrue(all(self.row(key).reason == "Requires Turn Off Comma Screen." for key in WAKE_KEYS))
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    self.assertFalse(any("Requires" in self.row(key).reason for key in WAKE_KEYS))
+    session = self.large_session()
+    session.display_page = "display"
+    self.params.put("ScreenWakeSpeed", 25, block=True)
+    for metric, text in ((False, "25 mph"), (True, "25 km/h")):
+      self.params.put_bool("IsMetric", metric, block=True)
+      row = next(row for row in session.system_snapshot().rows if row.key == "ScreenWakeSpeed")
+      self.assertEqual(value_text(row), text)
+    self.params.put("ScreenWakeSpeed", 0, block=True)
+    self.assertEqual(value_text(next(row for row in session.system_snapshot().rows if row.key == "ScreenWakeSpeed")), "Off")
 
   def test_retain_camera_saturation_is_off_by_default_and_independent(self):
     key = RETAIN_CAMERA_SATURATION

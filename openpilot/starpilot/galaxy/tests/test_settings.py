@@ -549,6 +549,8 @@ class SettingsGatewayTest(SettingsGatewayFixture):
       self.assertEqual(timeout["value"], "5")
       timer = next(row for row in display["rows"] if row["id"] == "OnroadScreenOffMinutes")
       self.assertEqual((timer["value"], timer["minimum"], timer["maximum"], timer["unit"]), ("0", 0, 30, "min"))
+      speed = next(row for row in display["rows"] if row["id"] == "ScreenWakeSpeed")
+      self.assertEqual((speed["value"], speed["minimum"], speed["maximum"], speed["step"], speed["unit"]), ("0", 0, 120, 5, "mph"))
       color = next(row for row in display["rows"] if row["id"] == "RetainCameraSaturation")
       self.assertEqual((color["value"], color["choices"]), ("Off", ["Off", "On"]))
       master = next(i for i, row in enumerate(display["rows"]) if row["label"] == "Custom Display Settings")

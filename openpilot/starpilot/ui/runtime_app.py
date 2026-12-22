@@ -936,7 +936,8 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
     state = replace(display, title="System", subtitle="Display, drive state, power, and offline maps.",
                     rows=display.rows + power.rows + maps.rows)
     if self.profile == Profile.LARGE:
-      display_rows = tuple(replace(row, presets=SYSTEM_PRESETS[row.key], page=row.key) if row.key in SYSTEM_PRESETS else row
+      display_rows = tuple(replace(row, presets=tuple((value, label.format(unit=row.unit)) for value, label in SYSTEM_PRESETS[row.key]),
+                                   page=row.key) if row.key in SYSTEM_PRESETS else row
                            for row in display.rows if not row.key.startswith(DISPLAY_AUTO_PREFIX))
       power_rows = tuple(replace(row, presets=SYSTEM_PRESETS[row.key], page=row.key) if row.key in SYSTEM_PRESETS else row
                          for row in power.rows)

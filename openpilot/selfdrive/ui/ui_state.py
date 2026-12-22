@@ -15,6 +15,7 @@ from openpilot.starpilot.aol.runtime import current_axis
 from openpilot.starpilot.schema_cache import get_cache, prewarm_cache_contracts
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
 from openpilot.starpilot.ui.display_preferences import AUTO, DisplayPreferences, read_preferences
+from openpilot.starpilot.ui.screen_wake import ScreenWake
 from openpilot.starpilot.ui.temperature import read_temperature_metric
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
@@ -561,6 +562,7 @@ class Device:
     self._onroad_screen_off_at = 0.0
     self._screen_drive_state = None
     self._screen_axes = None
+    self._screen_wake = ScreenWake()
     self._wake_touch_active = False
 
   def invalidate_display_preferences(self) -> None:
@@ -728,14 +730,18 @@ class Device:
         self._onroad_screen_off_at = now + 60 * self._display_preferences.screen_off_minutes
     else:
       self._screen_drive_state = self._screen_axes = None
+    if (ui_state.started and self._display_preferences.turn_off_screen and self._display_preferences.wakes and
+        self._screen_wake.update(ui_state, self._display_preferences, now)):
+      # Only the screen: menus still close on their own timeout.
+      self._onroad_screen_off_at = now + (60 * self._display_preferences.screen_off_minutes or self.interactive_timeout)
     interaction_timeout = now > self._interaction_time
     if interaction_timeout and not self._prev_timed_out:
       for callback in self._interactive_timeout_callbacks:
         callback()
     self._prev_timed_out = interaction_timeout
 
-    screen_timeout = (now >= self._onroad_screen_off_at and self._override_interactive_timeout is None
-                      if minutes_timer else interaction_timeout)
+    screen_timeout = now >= self._onroad_screen_off_at and (
+      self._override_interactive_timeout is None if minutes_timer else interaction_timeout)
     auto_screen_off = ui_state.started and self._display_preferences.turn_off_screen and screen_timeout and not critical and not gpu_loading
     self._set_awake(not self._screen_off and not auto_screen_off and (ui_state.started or not interaction_timeout or PC),
                     after_frame=self.defer_ignition_wake and self._ignition and not critical)

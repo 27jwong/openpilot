@@ -13,10 +13,16 @@ GPU_LOADING = "KeepScreenOnGpuLoading"
 SCREEN_OFF = "TurnOffCommaScreen"
 SCREEN_OFF_MINUTES = "OnroadScreenOffMinutes"
 RETAIN_CAMERA_SATURATION = "RetainCameraSaturation"
-MAX_SCREEN_OFF_MINUTES = 30
+WAKE_STEERING = "ScreenWakeSteering"
+WAKE_PEDALS = "ScreenWakePedals"
+WAKE_TURN_SIGNAL = "ScreenWakeTurnSignal"
+WAKE_CONFIDENCE = "ScreenWakeConfidence"
+WAKE_SPEED = "ScreenWakeSpeed"  # in the driver's own speed unit
+WAKE_KEYS = (WAKE_STEERING, WAKE_PEDALS, WAKE_TURN_SIGNAL, WAKE_CONFIDENCE, WAKE_SPEED)
+AMOUNTS = {SCREEN_OFF_MINUTES: (1, 30), WAKE_CONFIDENCE: (5, 95), WAKE_SPEED: (5, 120)}  # step and maximum; 0 is off
 CUSTOM_KEYS = (*BRIGHTNESS, *TIMEOUTS)
-DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, GPU_LOADING, RETAIN_CAMERA_SATURATION)
-KEYS = (MASTER, *CUSTOM_KEYS, SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
+DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, WAKE_STEERING, WAKE_PEDALS, WAKE_TURN_SIGNAL, GPU_LOADING, RETAIN_CAMERA_SATURATION)
+KEYS = (MASTER, *CUSTOM_KEYS, SCREEN_OFF, SCREEN_OFF_MINUTES, *WAKE_KEYS, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 SCREEN_OFF_DESCRIPTION = "Pauses Comma UI rendering to save CPU/GPU. Tap once to wake."
 MAX_RAW_BYTES = 16
 AUTO = 101
@@ -35,7 +41,7 @@ class SavedChoice:
 
 
 def default_value(key: str, *, large: bool) -> int:
-  if key in DISPLAY_SWITCHES or key == SCREEN_OFF_MINUTES:
+  if key in DISPLAY_SWITCHES or key in AMOUNTS:
     return 0
   if key in BRIGHTNESS:
     return AUTO
@@ -70,8 +76,9 @@ def read_choice(params: Any, key: str, *, large: bool) -> SavedChoice:
   value = int(raw)
   if key in DISPLAY_SWITCHES:
     return SavedChoice(raw, value if value in (0, 1) else None)
-  if key == SCREEN_OFF_MINUTES:
-    return SavedChoice(raw, value if 0 <= value <= MAX_SCREEN_OFF_MINUTES else None)
+  if key in AMOUNTS:
+    step, maximum = AMOUNTS[key]
+    return SavedChoice(raw, value if 0 <= value <= maximum and value % step == 0 else None)
   if key in BRIGHTNESS:
     return SavedChoice(raw, value if 5 <= value <= 100 or value in (0, AUTO) else None,
                        unsupported=value == 0)
@@ -89,6 +96,15 @@ class DisplayPreferences:
   driving_timeout: int = 10
   screen_off_minutes: int = 0
   retain_camera_saturation: bool = False
+  wake_steering: bool = False
+  wake_pedals: bool = False
+  wake_turn_signal: bool = False
+  wake_confidence: int = 0
+  wake_speed: int = 0
+
+  @property
+  def wakes(self) -> bool:
+    return bool(self.wake_steering or self.wake_pedals or self.wake_turn_signal or self.wake_confidence or self.wake_speed)
 
 
 def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
@@ -101,10 +117,20 @@ def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
   screen_off_minutes = (minutes.value or 0) if minutes.valid else 0
   saturation = read_choice(params, RETAIN_CAMERA_SATURATION, large=large)
   retain_camera_saturation = saturation.valid and saturation.value == 1
+  def chosen(key: str) -> int:
+    choice = read_choice(params, key, large=large)
+    return (choice.value or 0) if choice.valid else 0
+  wake: dict[str, Any] = {
+    "wake_steering": chosen(WAKE_STEERING) == 1,
+    "wake_pedals": chosen(WAKE_PEDALS) == 1,
+    "wake_turn_signal": chosen(WAKE_TURN_SIGNAL) == 1,
+    "wake_confidence": chosen(WAKE_CONFIDENCE),
+    "wake_speed": chosen(WAKE_SPEED),
+  }
   if not master.valid or master.value != 1:
     return DisplayPreferences(keep_screen_on_gpu_loading=keep_gpu, turn_off_screen=turn_off_screen,
                               driving_timeout=default_value("ScreenTimeoutOnroad", large=large),
-                              screen_off_minutes=screen_off_minutes, retain_camera_saturation=retain_camera_saturation)
+                              screen_off_minutes=screen_off_minutes, retain_camera_saturation=retain_camera_saturation, **wake)
   values = {key: read_choice(params, key, large=large) for key in CUSTOM_KEYS}
   def effective(key: str) -> int:
     saved = values[key]
@@ -114,4 +140,4 @@ def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
                             driving_brightness=effective("ScreenBrightnessOnroad"),
                             parked_timeout=effective("ScreenTimeout"),
                             driving_timeout=effective("ScreenTimeoutOnroad"), screen_off_minutes=screen_off_minutes,
-                            retain_camera_saturation=retain_camera_saturation)
+                            retain_camera_saturation=retain_camera_saturation, **wake)

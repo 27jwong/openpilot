@@ -289,6 +289,53 @@ class DisplayDeviceTests(unittest.TestCase):
       self.device.update()
       self.assertTrue(self.device.awake)
 
+  def test_wake_condition_holds_the_screen_then_the_usual_timer_runs_without_delaying_menus(self):
+    status = module.log.SelfdriveState.AlertStatus
+    state = NS(state=NS(raw=0), active=False, enabled=False, alertType="", alertStatus=status.normal)
+    car = NS(vEgo=20., vEgoCluster=20., leftBlinker=False, rightBlinker=False, steeringPressed=False, gasPressed=False, brakePressed=False,
+             cruiseState=NS(enabled=False))
+
+    class Messages(dict):
+      valid = alive = {"selfdriveState": True, "carState": True}
+
+    self.state.sm = Messages(selfdriveState=state, carState=car)
+    self.state.is_metric = self.state.has_longitudinal_control = False
+    self.state.started = self.state.ignition = True
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    self.params.put_bool("ScreenWakeTurnSignal", True, block=True)
+    for minutes, hold in ((0, 10.), (1, 60.)):
+      with self.subTest(minutes=minutes):
+        self.params.put(SCREEN_OFF_MINUTES, minutes, block=True)
+        self.device = module.Device()
+        callback = Mock()
+        self.device.add_interactive_timeout_callback(callback)
+        with (patch.object(self.device, "_start_brightness_thread"),
+              patch.object(module.gui_app, "_mouse_events", []),
+              patch.object(module.gui_app, "set_should_render"),
+              patch.object(module.time, "monotonic", return_value=100.) as clock):
+          def at(now):
+            clock.return_value = now
+            self.device.update()
+            return self.device.awake
+          self.assertTrue(at(100.))
+          self.assertFalse(at(161.))
+          callback.assert_called_once()
+          car.leftBlinker = True
+          self.assertTrue(at(170.))
+          self.assertTrue(at(300.))
+          car.leftBlinker = False
+          self.assertTrue(at(300. + hold - .1))
+          self.assertFalse(at(300. + hold + .1))
+          callback.assert_called_once()  # Waking is not a touch: an open menu closes when it always did.
+          car.leftBlinker = True
+          self.assertTrue(at(400.))
+          self.device.toggle_screen_off()
+          self.assertFalse(at(401.))  # The driver's own Screen Off wins.
+          state.alertStatus = status.critical
+          self.assertTrue(at(402.))
+          state.alertStatus = status.normal
+          car.leftBlinker = False
+
   def test_started_transition_refreshes_saved_profile_without_worker_restart(self):
     self.params.put_bool("StarPilotDisplayPreferencesEnabled", True, block=True)
     self.params.put("ScreenBrightnessOnroad", 80, block=True)
