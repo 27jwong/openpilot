@@ -3,6 +3,7 @@
 Distances are metres in the device frame (x forward, y right, z down) from the middle of the screen.
 """
 
+from collections import deque
 from functools import cache
 import time
 
@@ -11,7 +12,6 @@ import numpy as np
 from openpilot.cereal import log, messaging
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
-from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
@@ -29,7 +29,7 @@ PARAM = "SeeThroughScreen"
 # distance: eyes to screen in cm; eye: -1 left, 0 between, 1 right; shift: how far the picture was dragged right and down in mm
 DEFAULTS = {"enabled": False, "distance": 70, "eye": 0, "shift": (0.0, 0.0)}
 DISTANCE_LIMITS = (40, 120)
-SHIFT_LIMIT = 60
+SHIFT_LIMIT = 100
 EYES = {-1: "Left Eye", 0: "Both Eyes", 1: "Right Eye"}
 
 # comma 3X, measured from photos of the device (about 2 mm)
@@ -38,16 +38,20 @@ WIDE_LENS = np.array([0.02, -0.0395, -0.0185])
 CABIN_LENS = np.array([0.0, 0.0, 0.045])
 WIDE_FOCAL = 605.0  # pixels per radian: a fisheye, fitted on recorded turns; DEVICE_CAMERAS' flat lens is degrees off out here
 FACE_SCALE = np.array([1928, 1208]) / 598.0  # facePosition to slope, as in selfdrive/monitoring/policy.py
+EASE = 0.02  # seconds over which the picture follows each new face position
 EYES_ABOVE_FACE = 0.035  # the tracked point is about the nose tip
 HALF_EYE_SPACING = 0.0315
 CAMERA_HEIGHT = 1.22  # until calibrated
 TYPICAL_FACE = (0.164, -0.049)  # a left-hand-drive driver, until a face has been seen
-FACE_SMOOTHING = 0.1  # seconds
 MAX_FRAME_AGE = 0.5  # seconds
 MAX_SILENCE = 1.0  # seconds without selfdriveState
 # Moving the picture on with the car suits the road but misplaces traffic keeping pace; by the upper speed it no longer helps the road.
 SHIFT_FADE_SPEEDS = (22.0, 27.0)  # m/s
-SHOWN_LATER = 0.04  # seconds from drawing to the middle of the picture's time on screen (estimated)
+SHOWN_LATER = 0.035  # seconds from drawing to the middle of the picture's time on screen (estimated)
+PICTURE_TAKEN = 0.008  # seconds from a camera's start of frame to the lines that matter here, matched to the gyro
+FACE_FOUND = 0.042  # seconds from the cabin camera's start of frame to driverStateV2
+SMOOTH_FPS = 60  # the cameras run at 20, but the newest picture is aimed anew for every screen frame
+PICTURE_SIZE = (540, 270)  # drawn small and stretched: one camera pixel still covers about 5 of these
 FULL_LIGHT = 70.0  # the camera's light reading is 96-100 by day and 0 at night
 
 SHADER = """
@@ -80,13 +84,21 @@ SHADER = """
     vec3 bottom = mix(texture(texture0, b).rgb, texture(texture0, vec2(a.x, b.y)).rgb, near.x);
     return mix(bottom, top, near.y);
   }
+  // The wide camera shows grey road slightly green (on every drive checked), and the screen is far dimmer than daylight.
+  vec3 like_outside(vec3 rgb) {
+    float brightness = dot(rgb, vec3(0.299, 0.587, 0.114));
+    rgb = clamp(rgb + min(brightness / 0.2, 1.0) * vec3(0.0375, -0.019, 0.0), 0.0, 1.0);
+    rgb = pow(rgb, vec3(2.2));
+    rgb *= 3.0 / (1.0 + 2.0 * max(rgb.r, max(rgb.g, rgb.b)));  // up to 3 times brighter without clipping or changing the hue
+    return pow(rgb, vec3(1.0 / 2.2));
+  }
   void main() {
     vec3 screen = vec3(fragTexCoord, 1.0);
     vec3 ray = vec3(dot(row0, screen), dot(row1, screen), dot(row2, screen));
     ray += max(dot(closeness, screen), 0.0) * start;  // the road; above the horizon everything is far away
     float off_axis = max(length(ray.xy), 1e-6);
     vec2 pixel = 0.5 * frame_size + focal * atan(off_axis, ray.z) / off_axis * ray.xy;
-    fragColor = vec4(light * smooth_sample(pixel), 1.0);
+    fragColor = vec4(light * like_outside(smooth_sample(pixel)), 1.0);
   }
   """
 
@@ -106,10 +118,10 @@ def eye_position(face, distance: float, eye: int) -> np.ndarray:
   return offset + distance * ray / np.linalg.norm(ray)
 
 
-def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, road_height: float, travel: float = 0.0, turn: float = 0.0):
+def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, road_height: float, travel: float = 0.0, turned=(0.0, 0.0, 0.0)):
   """The shader's rows, start and closeness: what the eye sees through each spot of the screen, as seen by the wide camera.
 
-  The camera's picture is from before the car went `travel` metres and turned `turn` radians right.
+  The camera's picture is from before the car went `travel` metres and `turned` (radians: rolled right, nose up, to the right).
   """
   (width, height), (right, down) = SCREEN_SIZE, np.asarray(shift) / 1000
   ray_from_screen = np.array([[0.0, 0.0, 0.0], [width, 0.0, -width / 2 - right], [0.0, height, -height / 2 - down]])
@@ -118,7 +130,7 @@ def lines_of_sight(eye: np.ndarray, shift, wide_from_device_euler, road_euler, r
   forward, road_down = device_from_road[:, 0], device_from_road[:, 2]
   closeness = road_down @ ray_from_screen / (road_height - road_down @ eye)  # 1 / how many rays it takes to reach the road
   camera_from_device = view_frame_from_device_frame @ rot_from_euler(wide_from_device_euler)
-  camera_from_now = camera_from_device @ rot_from_euler(road_down * turn)
+  camera_from_now = camera_from_device @ rot_from_euler(turned)
   start = camera_from_now @ (eye + forward * travel) - camera_from_device @ WIDE_LENS
   return camera_from_now @ ray_from_screen, start, closeness
 
@@ -163,6 +175,70 @@ class WideWindow(CameraView):
       rl.set_shader_value(self.shader, self._locations[name], np.asarray(value, dtype=np.float32), UNIFORM_TYPES[name])
 
 
+class Turning:
+  """How far the device has turned (rolled right, nose up, to the right), from its gyro."""
+
+  def __init__(self):
+    self._times: deque[float] = deque(maxlen=64)  # 0.6 s
+    self._angles: deque[np.ndarray] = deque(maxlen=64)
+    self._offset: np.ndarray | None = None  # what the gyro reads at rest
+
+  def add(self, seconds: float, reading) -> None:
+    rate = -np.asarray(reading, dtype=float)[::-1]  # as in locationd
+    step = min(seconds - self._times[-1], 0.1) if self._times else 0.0
+    self._angles.append((self._angles[-1] if self._angles else np.zeros(3)) + rate * step)
+    self._times.append(seconds)
+
+  def correct(self, seconds: float, true_rate) -> None:
+    """Learn the gyro's offset from locationd, which has already taken it out."""
+    if len(self._times) > 8 and self._times[0] < seconds - 0.05:
+      offset = self._raw(seconds - 0.05, seconds) / 0.05 - true_rate
+      self._offset = offset if self._offset is None else self._offset + 0.02 * (offset - self._offset)
+
+  def _raw(self, start: float, end: float) -> np.ndarray:
+    angles = np.array(self._angles)
+    return np.array([np.interp(end, self._times, axis) - np.interp(start, self._times, axis) for axis in angles.T])
+
+  def between(self, start: float, end: float) -> np.ndarray:
+    """Radians turned; the end may be a little ahead of the last reading, which is taken to carry on."""
+    if len(self._times) < 8 or not self._times[0] <= start or end - self._times[-1] > 0.15:
+      return np.zeros(3)
+    last = self._times[-1]
+    turned = self._raw(start, end) + self._raw(self._times[-5], last) / (last - self._times[-5]) * max(end - last, 0.0)
+    return turned - (0.0 if self._offset is None else self._offset * (end - start))
+
+
+class Head:
+  """Where the driver's face will be, in facePosition units: tracks place and speed, and looks ahead only when it really moves."""
+
+  def __init__(self):
+    self._place = self.shown = np.array(TYPICAL_FACE)
+    self._speed = np.zeros(2)
+    self._seen = self._drawn = -np.inf
+
+  def add(self, seconds: float, face) -> None:
+    face, step = np.array(face), seconds - self._seen
+    if step > 0.3:
+      self._place, self._speed = face, np.zeros(2)
+    elif step > 0:
+      expected = self._place + self._speed * step
+      self._place = expected + 0.86 * (face - expected)
+      self._speed = self._speed + 0.72 * (face - expected) / 0.05  # tuned together on recorded heads, at 20 per second
+    self._seen = seconds
+
+  def at(self, seconds: float) -> np.ndarray:
+    ahead = seconds - self._seen
+    if ahead > 0.3:  # hidden: assumed to be where it was
+      target = self._place
+    else:
+      square = self._speed @ self._speed
+      target = self._place + self._speed * square / (square + 0.04 ** 2) * (0.8 * ahead + EASE)  # 0.04 is about 6 cm/s
+    step = min(seconds - self._drawn, 1.0)
+    self.shown = self.shown + (target - self.shown) * step / (EASE + step)
+    self._drawn = seconds
+    return self.shown
+
+
 class SeeThrough:
   """What a sleeping screen shows. The screen still counts as asleep, so waking it works as it always has."""
 
@@ -172,9 +248,14 @@ class SeeThrough:
     self._window: WideWindow | None = None
     self._frame_id = -1
     self._frame_time = -np.inf
-    self._face = [FirstOrderFilter(value, FACE_SMOOTHING, 1 / gui_app.target_fps, initialized=False) for value in TYPICAL_FACE]
+    self._small: rl.RenderTexture | None = None
+    self._gyro = None
+    self._sm: messaging.SubMaster | None = None
+    self._turning = Turning()
+    self._head = Head()
     self.face_seen = False
     self._failed = False
+    self._cycles = 0
 
   def use(self, settings: dict) -> None:
     self._settings = settings
@@ -209,24 +290,44 @@ class SeeThrough:
     try:
       window = self._window
       frame = window.frame
-      self._track_face()
-      eye = eye_position([f.x for f in self._face], self._settings["distance"] / 100, self._settings["eye"])
-      rows, start, closeness = lines_of_sight(eye, self._settings["shift"], *camera_alignment(), *self._motion_since(window.client.timestamp_sof))
+      if self._small is None:
+        self._small = rl.load_render_texture(*PICTURE_SIZE)
+        rl.set_texture_filter(self._small.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+        rl.set_texture_wrap(self._small.texture, rl.TextureWrap.TEXTURE_WRAP_CLAMP)
+      self._listen()
+      shown = time.clock_gettime(time.CLOCK_BOOTTIME) + SHOWN_LATER
+      eye = eye_position(self._head.at(shown), self._settings["distance"] / 100, self._settings["eye"])
+      motion = self._motion(window.client.timestamp_sof / 1e9 + PICTURE_TAKEN, shown)
+      rows, start, closeness = lines_of_sight(eye, self._settings["shift"], *camera_alignment(), *motion)
       window.uniforms = {"row0": rows[0], "row1": rows[1], "row2": rows[2], "start": start, "closeness": closeness,
                          "frame_size": (frame.width, frame.height), "focal": [WIDE_FOCAL], "light": [light]}
-      window._render_egl(rl.Rectangle(0, 0, frame.width, frame.height), rect)
+      width, height = PICTURE_SIZE
+      rl.begin_texture_mode(self._small)
+      try:
+        window._render_egl(rl.Rectangle(0, 0, frame.width, frame.height), rl.Rectangle(0, 0, width, height))
+      finally:
+        rl.end_texture_mode()  # or the whole UI would keep drawing in here, unseen
+      rl.draw_texture_pro(self._small.texture, rl.Rectangle(0, 0, width, -height), rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
     except Exception:
       self._fail()
 
   def draw_asleep(self, width: int, height: int) -> bool:
-    """One frame of a sleeping screen. False when it is dark and nothing was drawn."""
+    """One UI cycle of a sleeping screen, in several smooth frames. False when it is dark and nothing was drawn."""
     if not device.sleep_lit:
       return False
-    rl.begin_drawing()
-    rl.clear_background(rl.BLACK)
-    # At night the camera brightens the road and the backlight stops at 30%, so fade the picture out instead.
-    self.draw(rl.Rectangle(0, 0, width, height), min(max(ui_state.light_sensor, 0.0) / FULL_LIGHT, 1.0))
-    rl.end_drawing()
+    began, frames = time.monotonic(), max(SMOOTH_FPS // gui_app.target_fps, 1)
+    rl.set_target_fps(SMOOTH_FPS)
+    for _ in range(frames):
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      if self.poll():
+        # At night the camera brightens the road and the backlight stops at 30%, so fade the picture out instead.
+        self.draw(rl.Rectangle(0, 0, width, height), min(max(ui_state.light_sensor, 0.0) / FULL_LIGHT, 1.0))
+      rl.end_drawing()
+    rl.set_target_fps(gui_app.target_fps)
+    self._cycles += 1
+    if self._cycles % 600 == 0:  # about every 30 s; uiDebug says nothing while the screen is asleep
+      cloudlog.debug(f"see-through drew {frames} frames in {1000 * (time.monotonic() - began):.0f} ms")
     return True
 
   def _fail(self) -> None:
@@ -234,23 +335,32 @@ class SeeThrough:
     cloudlog.exception("see-through screen failed")
     self._failed = True
 
-  @staticmethod
-  def _motion_since(picture_ns: int) -> tuple[float, float]:
-    """How far to move the picture on, and how far the car turned right, between the camera taking it and the driver seeing it."""
+  def _motion(self, taken: float, shown: float) -> tuple[float, np.ndarray]:
+    """How far to move the picture on, and how far the car turned, between the camera taking it and the driver seeing it."""
     sm = ui_state.sm
-    age = (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - picture_ns) / 1e9 + SHOWN_LATER
-    turn_rate = sm["modelV2"].orientationRate.z if sm.alive["modelV2"] else []
     speed = sm["carState"].vEgo if sm.alive["carState"] else 0.0
-    return speed * age * np.interp(speed, SHIFT_FADE_SPEEDS, (1.0, 0.0)), (turn_rate[0] * age if len(turn_rate) else 0.0)
+    return speed * (shown - taken) * np.interp(speed, SHIFT_FADE_SPEEDS, (1.0, 0.0)), self._turning.between(taken, shown)
 
-  def _track_face(self) -> None:
-    sm = ui_state.sm
-    state = sm["driverStateV2"]
-    face = state.rightDriverData if sm["driverMonitoringState"].isRHD else state.leftDriverData
-    self.face_seen = sm.alive["driverStateV2"] and face.faceProb > 0.7 and max(face.facePositionStd, default=1.0) < 0.01
-    if self.face_seen:  # otherwise the head is assumed to be where it was
-      for smoothed, value in zip(self._face, face.facePosition, strict=False):
-        smoothed.update(value)
+  def _listen(self) -> None:
+    if self._sm is None:  # ui_state's is only read 20 times a second
+      self._gyro, self._sm = messaging.sub_sock("gyroscope"), messaging.SubMaster(["driverStateV2", "deviceMotion"])
+    for data in messaging.drain_sock_raw(self._gyro)[-64:]:
+      reading = messaging.log_from_bytes(data, log.Event).gyroscope
+      if reading.which() == "gyroUncalibrated":
+        self._turning.add(reading.timestamp / 1e9, reading.gyroUncalibrated.v)
+    sm = self._sm
+    sm.update(0)
+    if sm.updated["deviceMotion"] and sm["deviceMotion"].angularVelocityDevice.valid:
+      rate = sm["deviceMotion"].angularVelocityDevice
+      self._turning.correct(sm.logMonoTime["deviceMotion"] / 1e9 - 0.01, np.array([rate.x, rate.y, rate.z]))
+    if sm.updated["driverStateV2"]:
+      state = sm["driverStateV2"]
+      face = state.rightDriverData if ui_state.sm["driverMonitoringState"].isRHD else state.leftDriverData
+      self.face_seen = face.faceProb > 0.7 and max(face.facePositionStd, default=1.0) < 0.01
+      if self.face_seen:
+        self._head.add(sm.logMonoTime["driverStateV2"] / 1e9 - FACE_FOUND + PICTURE_TAKEN, face.facePosition)
+    elif not sm.alive["driverStateV2"]:
+      self.face_seen = False
 
 
 see_through = SeeThrough()
