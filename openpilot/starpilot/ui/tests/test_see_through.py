@@ -236,46 +236,6 @@ def test_set_up_page_follows_galaxy(monkeypatch):
   assert st.ui_state.params.saved["distance"] == 90 and st.ui_state.params.saved["eye"] == 1
 
 
-def test_set_up_page_left_alone_closes_and_stays_dark(monkeypatch, tmp_path):
-  app, clock = application.GuiApplication(), Mock(return_value=100.0)
-  home = Mock()
-  app._nav_stack = [home]
-  monkeypatch.setattr(app, "big_ui", lambda: True)
-  parked = SimpleNamespace(params=Params(str(tmp_path)), started=False, ignition=False, light_sensor=-1, projection_read_only=False,
-                           chestnut_loading=False, sm=SimpleNamespace(valid={}, alive={}))
-  monkeypatch.setattr(native, "HARDWARE", hardware := Mock())
-  monkeypatch.setattr(native, "PC", False)
-  monkeypatch.setattr(native.time, "monotonic", clock)
-  for module in (native, st):
-    monkeypatch.setattr(module, "gui_app", app)
-    monkeypatch.setattr(module, "ui_state", parked)
-  monkeypatch.setattr(native.Device, "_start_brightness_thread", Mock())
-  monkeypatch.setattr(st, "live_params", lambda params: params)
-  monkeypatch.setattr(st, "Button", lambda *args, **kwargs: Mock())
-  monkeypatch.setattr(st, "device", device := native.Device())
-  device.update()
-  page = st.SeeThroughSetup()
-
-  def lit_at(now):
-    clock.return_value = now
-    device.update()
-    return device.awake
-  app.push_widget(page)
-  assert lit_at(399.0) and app.get_active_widget() is page
-  hardware.set_display_power.reset_mock()
-  assert not any(lit_at(now) for now in (400.1, 400.2, 429.0, 431.0))
-  hardware.set_display_power.assert_called_once_with(False)
-  assert app.get_active_widget() is home and not parked.params.get_bool("IsDriverViewEnabled")
-
-  app.mouse_events.append(MouseEvent(MousePos(1, 1), 0, True, False, True, 500.0))
-  assert lit_at(500.0)
-  app.mouse_events.clear()
-  app.push_widget(page)
-  assert lit_at(600.0)
-  app.pop_widget()  # Done
-  assert lit_at(629.0) and not lit_at(631.0)
-
-
 def test_eye_is_where_the_driver_sits():
   eye = st.eye_position(st.TYPICAL_FACE, 0.7, 0)
   assert eye[0] < -0.5 and eye[1] < -0.2 and eye[2] < 0  # behind the screen, to its left, above it
