@@ -235,6 +235,38 @@ class DisplayDeviceTests(unittest.TestCase):
       self.device.update()
       self.assertTrue(self.device.awake)
 
+  def test_saved_settings_leave_a_sleeping_screen_off_and_extend_a_lit_one(self):
+    self.params.put_bool("StarPilotDisplayPreferencesEnabled", True, block=True)
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    for started in (False, True):
+      with self.subTest(started=started), \
+           patch.object(self.device, "_start_brightness_thread"), \
+           patch.object(module, "PC", False), \
+           patch.object(module.gui_app, "_mouse_events", []) as touches, \
+           patch.object(module.gui_app, "set_should_render"), \
+           patch.object(module.time, "monotonic") as clock:
+        def at(now, clock=clock):
+          clock.return_value = now
+          self.device.update()
+          return self.device.awake
+
+        timeout = "ScreenTimeoutOnroad" if started else "ScreenTimeout"
+        base = 1000. if started else 100.
+        self.state.started = self.state.ignition = started
+        self.params.put(timeout, 20, block=True)
+        self.assertTrue(at(base))
+        self.params.put_bool("RetainCameraSaturation", not started, block=True)
+        self.assertTrue(at(base + 15.))
+        self.assertTrue(at(base + 34.))  # Still lit: the change restarted its time.
+        self.assertFalse(at(base + 36.))
+        self.params.put(timeout, 40, block=True)
+        self.assertFalse(at(base + 38.))
+        touches.append(MouseEvent(MousePos(0, 0), 0, True, False, True, base + 50.))
+        self.assertTrue(at(base + 50.))
+        touches.clear()
+        self.assertTrue(at(base + 89.))  # The new time counts from the next wake.
+        self.assertFalse(at(base + 91.))
+
   def test_separate_minutes_timer_wakes_on_actions_without_delaying_interaction_timeout(self):
     self.params.put_bool(SCREEN_OFF, True, block=True)
     self.params.put(SCREEN_OFF_MINUTES, 1, block=True)

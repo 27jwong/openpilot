@@ -575,7 +575,8 @@ class Device:
     previous = self._display_preferences
     self._display_preferences = read_preferences(ui_state.params, large=gui_app.big_ui())
     self._display_refresh_time = now
-    if previous != self._display_preferences and self._interaction_time > 0:
+    # A setting saved from a phone must not light a sleeping screen.
+    if previous != self._display_preferences and self._interaction_time > 0 and self._awake:
       self._reset_interactive_timeout()
 
   @property
