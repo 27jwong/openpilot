@@ -10,11 +10,11 @@ const CARDS = {
       "KeepScreenOnGpuLoading"]),
     card("driving", "Driving Screen & Indicators", "bi-window-fullscreen", ["CameraView", "DriverCamera", "HideLeadMarker", "LeadInfo",
       "ShowBrakeStatus", "WheelBrakeLights", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget", "HidePersonalityAlerts"]),
-    card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
-      { collapsed: true, desc: "Colored border signals and how much they animate." }),
-    // Last, because a page starts with its first collapsible card open.
+    // Before Border & Motion: a page starts with its first collapsible card open.
     card("wake", "Wake Conditions", "bi-alarm", ["ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal", "ScreenWakeConfidence",
       "ScreenWakeSpeed"], { collapsed: true, desc: "What else wakes the screen that Turn Off Comma Screen turned off." }),
+    card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
+      { collapsed: true, desc: "Colored border signals and how much they animate." }),
   ],
   slc: [
     card("signs", "Speed Limit Signs", "bi-signpost-split", ["ShowSpeedLimits"]),
