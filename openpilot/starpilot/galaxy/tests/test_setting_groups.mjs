@@ -21,7 +21,12 @@ assert.deepEqual(hidden(undefined, [{ label: 'SLC', value: 'Off' }]), [])
 const sleep = value => [row('TurnOffCommaScreen', value), row('ScreenWakeTurnSignal'), row('KeepScreenOnGpuLoading'), row('ScreenWakeSpeed', '0')]
 assert.deepEqual(hidden('display', sleep('Off')), ['ScreenWakeTurnSignal', 'ScreenWakeSpeed'])
 assert.deepEqual(hidden('display', sleep('On')), [])
-assert.deepEqual(cards('display', sleep('On')), [['Screen Sleep', ['TurnOffCommaScreen', 'ScreenWakeTurnSignal', 'ScreenWakeSpeed', 'KeepScreenOnGpuLoading']]])
+assert.deepEqual(cards('display', sleep('On')), [['Screen Sleep', ['TurnOffCommaScreen', 'KeepScreenOnGpuLoading']],
+  ['Wake Conditions', ['ScreenWakeTurnSignal', 'ScreenWakeSpeed']]])
+// They start closed: a page opens its first collapsible card, and that stays Border & Motion.
+const folding = [...sleep('On'), row('BlindSpotMetrics')]
+assert.deepEqual(groupSettings('display', folding, folding.map((item, index) => ({ row: item, index, visible: true })))
+  .filter(({ collapsible }) => collapsible).map(({ title }) => title), ['Border & Motion', 'Wake Conditions'])
 
 // Speed limit sources stay, and unnamed offset rows follow the offsets.
 const offsets = [row('', 'Fixed speed ranges', { label: 'Offset policy', available: false }), row('slc:offset:1', '0', { reason: 'Adds.' }),

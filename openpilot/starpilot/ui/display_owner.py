@@ -36,6 +36,7 @@ WAKE_REASONS = {
   WAKE_CONFIDENCE: "While the confidence ball is below this: yellow is under 50%, red under 20%. 0% is off.",
   WAKE_SPEED: "While you drive slower than this. 0 is off.",
 }
+WAKE_PAGE = "display:wake"
 AUTO_PREFIX = "display:auto:"
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, *WAKE_KEYS, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 BRIGHTNESS_CHOICES = ("Auto",) + tuple(f"{number}%" for number in range(5, 101))
@@ -52,6 +53,15 @@ def _display(key: str, value: int | None, valid: bool, unsupported: bool) -> str
   if key in BRIGHTNESS:
     return "Auto" if value == AUTO else str(value)
   return str(value)
+
+
+def nest_wake_rows(rows: tuple[FeatureRow, ...]) -> tuple[FeatureRow, ...]:
+  """For the large display page: one row that opens the wake conditions, in place of all of them."""
+  on = sum(row.key in WAKE_KEYS and (row.value == "On" or row.value.isdigit() and row.value != "0") for row in rows)
+  sleeps = any(row.key == SCREEN_OFF and row.value == "On" for row in rows)
+  entry = FeatureRow("", "Wake Conditions", f"{on} on" if on else "Off", page=WAKE_PAGE, available=True,
+                     reason="What else wakes the sleeping screen." if sleeps else "Requires Turn Off Comma Screen.")
+  return tuple(entry if row.key == WAKE_KEYS[0] else row for row in rows if row.key not in WAKE_KEYS[1:])
 
 
 class DisplayOwner:

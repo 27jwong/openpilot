@@ -11,7 +11,7 @@ import unittest
 
 from openpilot.common.params import Params
 from openpilot.starpilot.ui import display_compact
-from openpilot.starpilot.ui.display_owner import DisplayOwner
+from openpilot.starpilot.ui.display_owner import DisplayOwner, WAKE_PAGE
 from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, WAKE_KEYS, read_choice, read_preferences
 from openpilot.starpilot.ui.feature_settings_state import (
   FEATURE_CONTROL_LEFT, FEATURE_CONTROL_RIGHT, FEATURE_ROW_HEIGHT, FEATURE_VISIBLE_ROWS,
@@ -86,7 +86,7 @@ class DisplaySettingsTests(unittest.TestCase):
           submenu = session.system_snapshot()
           self.assertEqual(tuple(row.key for row in submenu.rows), (MASTER, "ScreenBrightness", "ScreenBrightnessOnroad",
                                                                    "ScreenTimeout", "ScreenTimeoutOnroad", SCREEN_OFF, "OnroadScreenOffMinutes",
-                                                                   *WAKE_KEYS, RETAIN_CAMERA_SATURATION))
+                                                                   "", RETAIN_CAMERA_SATURATION))
           self.assertEqual(submenu.rows[1].source, self.row("ScreenBrightness").source)
           self.assertEqual(submenu.rows[1].dependencies, self.row("ScreenBrightness").dependencies)
           session._display_ui(FeatureUiAction("back"))
@@ -154,10 +154,10 @@ class DisplaySettingsTests(unittest.TestCase):
         inputs.release(800, y, root)
         submenu = session.system_snapshot()
         self.assertEqual(submenu.page, "display")
-        self.assertEqual(len(submenu.rows), 13)
+        self.assertEqual(len(submenu.rows), 9)
         self.assertEqual(submenu.rows[0].key, MASTER)
         self.assertTrue(all(not row.available for row in submenu.rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", *WAKE_KEYS, RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", "", RETAIN_CAMERA_SATURATION)))
         self.assertTrue(submenu.rows[-1].available)
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         session._emit(ShellRequest("settings", SettingsAction(SettingsActionKind.CLOSE)))
@@ -179,7 +179,7 @@ class DisplaySettingsTests(unittest.TestCase):
         self.assertEqual(session.system_snapshot().page, "display")
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         self.assertTrue(all(not row.available for row in session.system_snapshot().rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", *WAKE_KEYS, RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", "", RETAIN_CAMERA_SATURATION)))
         session._display_ui(FeatureUiAction("back"))
         self.parked = False
         root = session.system_snapshot()
@@ -259,6 +259,8 @@ class DisplaySettingsTests(unittest.TestCase):
           session = self.large_session(expanded)
           if key not in (HOURS, VOLTS):
             session._display_ui(FeatureUiAction("open", session.system_snapshot().rows[2]))
+          if key in WAKE_KEYS:
+            session._display_ui(FeatureUiAction("open", next(row for row in session.system_snapshot().rows if row.page == WAKE_PAGE)))
           overview = session.system_snapshot()
           index = next(i for i, row in enumerate(overview.rows) if row.key == key)
           session.display_scroll = index // FEATURE_VISIBLE_ROWS * FEATURE_VISIBLE_ROWS
@@ -408,7 +410,7 @@ class DisplaySettingsTests(unittest.TestCase):
     self.params.put_bool(SCREEN_OFF, True, block=True)
     self.assertFalse(any("Requires" in self.row(key).reason for key in WAKE_KEYS))
     session = self.large_session()
-    session.display_page = "display"
+    session.display_page = WAKE_PAGE
     self.params.put("ScreenWakeSpeed", 25, block=True)
     for metric, text in ((False, "25 mph"), (True, "25 km/h")):
       self.params.put_bool("IsMetric", metric, block=True)
@@ -416,6 +418,44 @@ class DisplaySettingsTests(unittest.TestCase):
       self.assertEqual(value_text(row), text)
     self.params.put("ScreenWakeSpeed", 0, block=True)
     self.assertEqual(value_text(next(row for row in session.system_snapshot().rows if row.key == "ScreenWakeSpeed")), "Off")
+
+  def test_wake_conditions_open_from_one_row_and_back_returns_to_it(self):
+    for expanded in (True, False):
+      session = self.large_session(expanded)
+      session.display_page = "display"
+      def snapshot(session=session, expanded=expanded):
+        return replace(session.system_snapshot(), scroll=0 if session.display_edit_key else session.display_scroll, sidebar_expanded=expanded)
+      index = next(i for i, row in enumerate(snapshot().rows) if row.page == WAKE_PAGE)
+      session.display_scroll = scroll = index // FEATURE_VISIBLE_ROWS * FEATURE_VISIBLE_ROWS
+      self.assertGreater(scroll, 0)
+      display = snapshot()
+      self.assertTrue(self.touch(session, display, (FEATURE_CONTROL_LEFT, feature_row_top(display) + (index - scroll) * FEATURE_ROW_HEIGHT,
+                                                   FEATURE_CONTROL_RIGHT - FEATURE_CONTROL_LEFT, FEATURE_ROW_HEIGHT)))
+      wake = snapshot()
+      self.assertEqual((wake.title, wake.parent_title, wake.scroll), ("Wake Conditions", "Custom Display Settings", 0))
+      self.assertEqual(tuple(row.key for row in wake.rows), WAKE_KEYS)
+      session._display_ui(FeatureUiAction("open", wake.rows[-1]))
+      self.assertEqual((snapshot().title, snapshot().parent_title), ("Wake Below Speed", "Wake Conditions"))
+      for title, position in (("Wake Conditions", 0), ("Custom Display Settings", scroll), ("System", 0)):
+        session._emit(ShellRequest("settings", SettingsAction(SettingsActionKind.CLOSE)))
+        self.assertEqual((snapshot().title, session.display_scroll), (title, position))
+
+  def test_the_wake_conditions_row_says_how_many_are_on(self):
+    session = self.large_session()
+    session.display_page = "display"
+    def shown():
+      row = next(row for row in session.system_snapshot().rows if row.page == WAKE_PAGE)
+      self.assertTrue(row.available)
+      return row.value, row.reason
+    self.assertEqual(shown(), ("Off", "Requires Turn Off Comma Screen."))
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    self.assertEqual(shown(), ("Off", "What else wakes the sleeping screen."))
+    self.params.put_bool("ScreenWakePedals", True, block=True)
+    self.params.put("ScreenWakeConfidence", 20, block=True)
+    self.params.put("ScreenWakeSpeed", 0, block=True)
+    self.assertEqual(shown()[0], "2 on")
+    Path(self.params.get_param_path("ScreenWakeConfidence")).write_bytes(b"bad")  # Off while driving, too.
+    self.assertEqual(shown()[0], "1 on")
 
   def test_retain_camera_saturation_is_off_by_default_and_independent(self):
     key = RETAIN_CAMERA_SATURATION

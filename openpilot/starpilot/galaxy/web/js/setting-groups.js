@@ -7,11 +7,14 @@ const CARDS = {
     card("brightness", "Brightness & Timeouts", "bi-brightness-high", ["StarPilotDisplayPreferencesEnabled", "ScreenBrightness",
       "ScreenBrightnessOnroad", "ScreenTimeout", "ScreenTimeoutOnroad"]),
     card("sleep", "Screen Sleep", "bi-moon-stars", ["TurnOffCommaScreen", "OnroadScreenOffMinutes", "SeeThroughScreen", "SeeThroughScreen:*",
-      "ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal", "ScreenWakeConfidence", "ScreenWakeSpeed", "KeepScreenOnGpuLoading"]),
+      "KeepScreenOnGpuLoading"]),
     card("driving", "Driving Screen & Indicators", "bi-window-fullscreen", ["CameraView", "DriverCamera", "HideLeadMarker", "LeadInfo",
       "ShowBrakeStatus", "WheelBrakeLights", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget", "HidePersonalityAlerts"]),
     card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
       { collapsed: true, desc: "Colored border signals and how much they animate." }),
+    // Last, because a page starts with its first collapsible card open.
+    card("wake", "Wake Conditions", "bi-alarm", ["ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal", "ScreenWakeConfidence",
+      "ScreenWakeSpeed"], { collapsed: true, desc: "What else wakes the screen that Turn Off Comma Screen turned off." }),
   ],
   slc: [
     card("signs", "Speed Limit Signs", "bi-signpost-split", ["ShowSpeedLimits"]),
