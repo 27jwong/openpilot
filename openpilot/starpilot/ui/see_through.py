@@ -371,7 +371,7 @@ class SeeThroughSetup(Widget):
     self._recenter = self._child(Button(lambda: tr("Re-center"), lambda: self._save(shift=DEFAULTS["shift"]), font_size=50))
     self._drag_from: MousePos | None = None
     self._done = self._child(Button(lambda: tr("Done"), gui_app.pop_widget, button_style=ButtonStyle.PRIMARY))
-    device.add_interactive_timeout_callback(self._close)
+    device.add_interactive_timeout_callback(self._time_out)
 
   def show_event(self):
     super().show_event()
@@ -387,6 +387,11 @@ class SeeThroughSetup(Widget):
   def _close(self):
     if gui_app.get_active_widget() is self:
       gui_app.pop_widget()
+
+  def _time_out(self):
+    expired = device._interaction_time
+    self._close()
+    device._interaction_time = expired  # closing starts a fresh time, which would light the screen again
 
   def _read(self):
     self._settings, self._read_time = read_settings(ui_state.params), time.monotonic()
