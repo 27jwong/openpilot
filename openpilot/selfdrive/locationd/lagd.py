@@ -561,6 +561,16 @@ def retrieve_speed_bins(params: Params, CP: car.CarParams) -> list[SavedBin | No
   return None
 
 
+def restore_saved_lag(params: Params, lag_learner: LateralLagEstimator, CP: car.CarParams):
+  # The all-speed value can't be read after an update that changed the message schema. The bins do their
+  # own car and version checks, so they are kept anyway instead of being learned again from nothing.
+  initial_lag_params = retrieve_initial_lag(params, CP)
+  bin_states = retrieve_speed_bins(params, CP)
+  if initial_lag_params is not None or bin_states is not None:
+    lag, valid_blocks = initial_lag_params if initial_lag_params is not None else (lag_learner.initial_lag, 0)
+    lag_learner.reset(lag, valid_blocks, bin_states)
+
+
 def save_speed_bins_on_exit(params: Params, lag_learner: LateralLagEstimator, CP: car.CarParams):
   # without this, up to a minute of the filling blocks is lost at the end of every drive. A drive that
   # took no estimate has nothing to add, so it leaves the saved table alone
@@ -584,9 +594,7 @@ def main():
   from openpilot.starpilot.lateral.gm_geometry_runtime import GeometryPublicationOwner
   geometry_owner = GeometryPublicationOwner(params, CP)
   drop_state_from_other_default(params, lag_learner.initial_lag)
-  if (initial_lag_params := retrieve_initial_lag(params, CP)) is not None:
-    lag, valid_blocks = initial_lag_params
-    lag_learner.reset(lag, valid_blocks, retrieve_speed_bins(params, CP))
+  restore_saved_lag(params, lag_learner, CP)
 
   try:
     while True:

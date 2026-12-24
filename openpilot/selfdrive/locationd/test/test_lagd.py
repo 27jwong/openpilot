@@ -10,7 +10,7 @@ from openpilot.common.parameterized import parameterized
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from openpilot.selfdrive.locationd.lagd import LateralLagEstimator, retrieve_initial_lag, retrieve_speed_bins, drop_state_from_other_default, \
-                                               masked_normalized_cross_correlation, speed_bin_idx, save_speed_bins_on_exit, \
+                                               masked_normalized_cross_correlation, speed_bin_idx, save_speed_bins_on_exit, restore_saved_lag, \
                                                BLOCK_NUM_NEEDED, BLOCK_SIZE, MIN_OKAY_WINDOW_SEC, VERSION, MIN_LAG, MAX_LAG, \
                                                SPEED_BIN_SPEEDS, SPEED_BIN_MIN_VEGO, SPEED_BIN_ENTRY_BUFFER_SEC, SPEED_BINS_PARAM
 from openpilot.common.params import Params
@@ -259,6 +259,33 @@ class TestLagd(OpenpilotTestCase):
       params.put(SPEED_BINS_PARAM, {**state, **change})
       assert retrieve_speed_bins(params, CP) is None
       assert params.get(SPEED_BINS_PARAM) is None
+
+  def test_speed_bins_survive_an_unreadable_all_speed_value(self):
+    # an update that changes the message schema makes the previous drive's car params unreadable
+    params = Params()
+    CP = get_test_car_params()
+    estimator = LateralLagEstimator(CP, DT)
+    estimator.reset(0.3, BLOCK_NUM_NEEDED, [(0.5, BLOCK_NUM_NEEDED), None, None, None, None, (0.35, 50)])
+    params.put(SPEED_BINS_PARAM, estimator.get_speed_bins_state(CP))
+    put_cache(params, "LiveDelay", estimator.get_msg(True), block=True)
+    params.put("CarParamsPrevRoute", b"saved by another version", block=True)
+
+    restored = LateralLagEstimator(CP, DT)
+    restore_saved_lag(params, restored, CP)
+    lags = restored.get_bin_lags()
+    assert lags[0] == pytest.approx(0.5) and lags[5] == pytest.approx(0.35)
+    assert lags[1:5] == pytest.approx([restored.initial_lag] * 4)
+    assert restored.block_avg.valid_blocks == 0
+
+    put_cache(params, "CarParamsPrevRoute", CP, block=True)
+    restore_saved_lag(params, restored, CP)
+    assert restored.block_avg.valid_blocks == BLOCK_NUM_NEEDED
+
+  def test_nothing_saved_starts_from_the_default(self):
+    CP = get_test_car_params()
+    estimator = LateralLagEstimator(CP, DT)
+    restore_saved_lag(Params(), estimator, CP)
+    assert estimator.get_bin_lags() == pytest.approx([estimator.initial_lag] * len(SPEED_BIN_SPEEDS))
 
   def test_speed_bins_keep_the_filling_block(self):
     params = Params()
