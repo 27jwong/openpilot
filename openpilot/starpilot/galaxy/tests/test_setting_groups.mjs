@@ -17,16 +17,21 @@ assert.deepEqual(hidden('display', [row('SeeThroughScreen'), row('SeeThroughScre
 assert.deepEqual(hidden('unknown', display('Off')), [])
 assert.deepEqual(hidden(undefined, [{ label: 'SLC', value: 'Off' }]), [])
 
-// Without automatic sleep there is nothing for the wake conditions to wake.
+// Without automatic sleep the conditions do nothing.
 const sleep = value => [row('TurnOffCommaScreen', value), row('ScreenWakeTurnSignal'), row('KeepScreenOnGpuLoading'), row('ScreenWakeSpeed', '0')]
 assert.deepEqual(hidden('display', sleep('Off')), ['ScreenWakeTurnSignal', 'ScreenWakeSpeed'])
 assert.deepEqual(hidden('display', sleep('On')), [])
 assert.deepEqual(cards('display', sleep('On')), [['Screen Sleep', ['TurnOffCommaScreen', 'KeepScreenOnGpuLoading']],
-  ['Wake Conditions', ['ScreenWakeTurnSignal', 'ScreenWakeSpeed']]])
+  ['Screen On/Off Conditions', ['ScreenWakeTurnSignal', 'ScreenWakeSpeed']]])
 // They start open: a page opens its first collapsible card. With sleep off that is Border & Motion.
 const folding = [...sleep('On'), row('BlindSpotMetrics')]
 assert.deepEqual(groupSettings('display', folding, folding.map((item, index) => ({ row: item, index, visible: true })))
-  .filter(({ collapsible }) => collapsible).map(({ title }) => title), ['Wake Conditions', 'Border & Motion'])
+  .filter(({ collapsible }) => collapsible).map(({ title }) => title), ['Screen On/Off Conditions', 'Border & Motion'])
+// A threshold shows only while its condition does something, and never without automatic sleep.
+const slow = (sleeps, action) => [row('TurnOffCommaScreen', sleeps), row('ScreenWakeSpeedAction', action), row('ScreenWakeSpeed', '5')]
+assert.deepEqual(hidden('display', slow('On', 'No Effect')), ['ScreenWakeSpeed'])
+assert.deepEqual(hidden('display', slow('On', 'Turn Screen Off')), [])
+assert.deepEqual(hidden('display', slow('Off', 'Turn Screen On')), ['ScreenWakeSpeedAction', 'ScreenWakeSpeed'])
 
 // Speed limit sources stay, and unnamed offset rows follow the offsets.
 const offsets = [row('', 'Fixed speed ranges', { label: 'Offset policy', available: false }), row('slc:offset:1', '0', { reason: 'Adds.' }),

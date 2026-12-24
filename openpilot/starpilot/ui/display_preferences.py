@@ -16,12 +16,22 @@ RETAIN_CAMERA_SATURATION = "RetainCameraSaturation"
 WAKE_STEERING = "ScreenWakeSteering"
 WAKE_PEDALS = "ScreenWakePedals"
 WAKE_TURN_SIGNAL = "ScreenWakeTurnSignal"
+WAKE_CONFIDENCE_ACTION = "ScreenWakeConfidenceAction"
 WAKE_CONFIDENCE = "ScreenWakeConfidence"
+WAKE_SPEED_ACTION = "ScreenWakeSpeedAction"
 WAKE_SPEED = "ScreenWakeSpeed"  # in the driver's own speed unit
-WAKE_KEYS = (WAKE_STEERING, WAKE_PEDALS, WAKE_TURN_SIGNAL, WAKE_CONFIDENCE, WAKE_SPEED)
-AMOUNTS = {SCREEN_OFF_MINUTES: (1, 30), WAKE_CONFIDENCE: (5, 95), WAKE_SPEED: (5, 120)}  # step and maximum; 0 is off
+WAKE_DRIVE_START = "ScreenWakeDriveStart"
+WAKE_DRIVE_END = "ScreenWakeDriveEnd"
+WAKE_ENGAGEMENT = "ScreenWakeEngagement"
+WAKE_ALERTS = "ScreenWakeAlerts"
+WAKE_THRESHOLDS = {WAKE_CONFIDENCE: WAKE_CONFIDENCE_ACTION, WAKE_SPEED: WAKE_SPEED_ACTION}
+WAKE_KEYS = (WAKE_DRIVE_START, WAKE_DRIVE_END, WAKE_ENGAGEMENT, WAKE_ALERTS, WAKE_STEERING, WAKE_PEDALS, WAKE_TURN_SIGNAL,
+             WAKE_CONFIDENCE_ACTION, WAKE_CONFIDENCE, WAKE_SPEED_ACTION, WAKE_SPEED)
+WAKE_ACTIONS = tuple(key for key in WAKE_KEYS if key not in WAKE_THRESHOLDS)
+NO_EFFECT, TURN_ON, TURN_OFF = 0, 1, 2  # as saved: these began as switches, where 1 was On
+AMOUNTS = {SCREEN_OFF_MINUTES: (1, 0, 30), WAKE_CONFIDENCE: (5, 5, 95), WAKE_SPEED: (5, 5, 120)}  # step, minimum, maximum
 CUSTOM_KEYS = (*BRIGHTNESS, *TIMEOUTS)
-DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, WAKE_STEERING, WAKE_PEDALS, WAKE_TURN_SIGNAL, GPU_LOADING, RETAIN_CAMERA_SATURATION)
+DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 KEYS = (MASTER, *CUSTOM_KEYS, SCREEN_OFF, SCREEN_OFF_MINUTES, *WAKE_KEYS, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 SCREEN_OFF_DESCRIPTION = "Pauses Comma UI rendering to save CPU/GPU. Tap once to wake."
 MAX_RAW_BYTES = 16
@@ -41,7 +51,11 @@ class SavedChoice:
 
 
 def default_value(key: str, *, large: bool) -> int:
-  if key in DISPLAY_SWITCHES or key in AMOUNTS:
+  if key in (WAKE_DRIVE_START, WAKE_DRIVE_END):
+    return TURN_ON
+  if key in WAKE_THRESHOLDS:
+    return 20 if key == WAKE_CONFIDENCE else 5
+  if key in DISPLAY_SWITCHES or key in AMOUNTS or key in WAKE_ACTIONS:
     return 0
   if key in BRIGHTNESS:
     return AUTO
@@ -52,13 +66,24 @@ def default_value(key: str, *, large: bool) -> int:
   raise KeyError(key)
 
 
+def unset_value(params: Any, key: str, *, large: bool) -> int:
+  """What a setting does until the driver chooses, where that depends on another one."""
+  if key in (WAKE_ENGAGEMENT, WAKE_ALERTS):  # They restart the On-Road Screen Off Timer.
+    return TURN_ON if read_choice(params, SCREEN_OFF_MINUTES, large=large).value else NO_EFFECT
+  for threshold, action in WAKE_THRESHOLDS.items():
+    if key == action:  # Before there was a choice, a saved threshold turned the screen on and 0 was off.
+      saved = read_choice(params, threshold, large=large)
+      return TURN_ON if saved.valid and saved.raw not in (None, b"0") else NO_EFFECT
+  return default_value(key, large=large)
+
+
 def read_choice(params: Any, key: str, *, large: bool) -> SavedChoice:
   if key not in KEYS:
     raise KeyError(key)
   try:
     descriptor = os.open(params.get_param_path(key), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
   except FileNotFoundError:
-    return SavedChoice(None, default_value(key, large=large))
+    return SavedChoice(None, unset_value(params, key, large=large))
   except (AttributeError, OSError, TypeError, ValueError):
     return SavedChoice(None, None, False)
   try:
@@ -76,9 +101,13 @@ def read_choice(params: Any, key: str, *, large: bool) -> SavedChoice:
   value = int(raw)
   if key in DISPLAY_SWITCHES:
     return SavedChoice(raw, value if value in (0, 1) else None)
+  if key in WAKE_ACTIONS:
+    return SavedChoice(raw, value if value in (NO_EFFECT, TURN_ON, TURN_OFF) else None)
+  if key in WAKE_THRESHOLDS and value == 0:
+    return SavedChoice(raw, default_value(key, large=large))
   if key in AMOUNTS:
-    step, maximum = AMOUNTS[key]
-    return SavedChoice(raw, value if 0 <= value <= maximum and value % step == 0 else None)
+    step, minimum, maximum = AMOUNTS[key]
+    return SavedChoice(raw, value if minimum <= value <= maximum and value % step == 0 else None)
   if key in BRIGHTNESS:
     return SavedChoice(raw, value if 5 <= value <= 100 or value in (0, AUTO) else None,
                        unsupported=value == 0)
@@ -96,15 +125,25 @@ class DisplayPreferences:
   driving_timeout: int = 10
   screen_off_minutes: int = 0
   retain_camera_saturation: bool = False
-  wake_steering: bool = False
-  wake_pedals: bool = False
-  wake_turn_signal: bool = False
-  wake_confidence: int = 0
-  wake_speed: int = 0
+  # NO_EFFECT, TURN_ON or TURN_OFF
+  wake_drive_start: int = TURN_ON
+  wake_drive_end: int = TURN_ON
+  wake_engagement: int = NO_EFFECT
+  wake_alerts: int = NO_EFFECT
+  wake_steering: int = NO_EFFECT
+  wake_pedals: int = NO_EFFECT
+  wake_turn_signal: int = NO_EFFECT
+  wake_confidence_action: int = NO_EFFECT
+  wake_speed_action: int = NO_EFFECT
+  # Their thresholds
+  wake_confidence: int = 20
+  wake_speed: int = 5
 
   @property
   def wakes(self) -> bool:
-    return bool(self.wake_steering or self.wake_pedals or self.wake_turn_signal or self.wake_confidence or self.wake_speed)
+    """Whether anything during a drive changes the screen."""
+    return bool(self.wake_engagement or self.wake_alerts or self.wake_steering or self.wake_pedals or self.wake_turn_signal or
+                self.wake_confidence_action or self.wake_speed_action)
 
 
 def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
@@ -117,13 +156,19 @@ def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
   screen_off_minutes = (minutes.value or 0) if minutes.valid else 0
   saturation = read_choice(params, RETAIN_CAMERA_SATURATION, large=large)
   retain_camera_saturation = saturation.valid and saturation.value == 1
-  def chosen(key: str) -> int:
+  def chosen(key: str, unset: int = 0) -> int:
     choice = read_choice(params, key, large=large)
-    return (choice.value or 0) if choice.valid else 0
+    return choice.value if choice.valid and choice.value is not None else unset
   wake: dict[str, Any] = {
-    "wake_steering": chosen(WAKE_STEERING) == 1,
-    "wake_pedals": chosen(WAKE_PEDALS) == 1,
-    "wake_turn_signal": chosen(WAKE_TURN_SIGNAL) == 1,
+    "wake_drive_start": chosen(WAKE_DRIVE_START, TURN_ON),
+    "wake_drive_end": chosen(WAKE_DRIVE_END, TURN_ON),
+    "wake_engagement": chosen(WAKE_ENGAGEMENT),
+    "wake_alerts": chosen(WAKE_ALERTS),
+    "wake_steering": chosen(WAKE_STEERING),
+    "wake_pedals": chosen(WAKE_PEDALS),
+    "wake_turn_signal": chosen(WAKE_TURN_SIGNAL),
+    "wake_confidence_action": chosen(WAKE_CONFIDENCE_ACTION),
+    "wake_speed_action": chosen(WAKE_SPEED_ACTION),
     "wake_confidence": chosen(WAKE_CONFIDENCE),
     "wake_speed": chosen(WAKE_SPEED),
   }

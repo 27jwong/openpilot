@@ -14,7 +14,7 @@ from openpilot.common.params import Params
 from openpilot.starpilot.aol.runtime import current_axis
 from openpilot.starpilot.schema_cache import get_cache, prewarm_cache_contracts
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
-from openpilot.starpilot.ui.display_preferences import AUTO, DisplayPreferences, read_preferences
+from openpilot.starpilot.ui.display_preferences import AUTO, NO_EFFECT, TURN_OFF, TURN_ON, DisplayPreferences, read_preferences
 from openpilot.starpilot.ui.screen_wake import ScreenWake
 from openpilot.starpilot.ui.temperature import read_temperature_metric
 from openpilot.common.realtime import drop_realtime
@@ -617,6 +617,13 @@ class Device:
     self._interaction_time = now + self.interactive_timeout
     self._onroad_screen_off_at = now + 60 * self._display_preferences.screen_off_minutes
 
+  def _drive_changed(self, *, began: bool) -> None:
+    preferences = self._display_preferences
+    action = TURN_ON if not preferences.turn_off_screen else preferences.wake_drive_start if began else preferences.wake_drive_end
+    self._reset_interactive_timeout()
+    if action == TURN_OFF or action == NO_EFFECT and not self._awake:
+      self._interaction_time = self._onroad_screen_off_at = time.monotonic() - 0.001
+
   def add_interactive_timeout_callback(self, callback: Callable):
     self._interactive_timeout_callbacks.append(callback)
 
@@ -630,7 +637,7 @@ class Device:
     self._refresh_display_preferences()
 
     if started_changed:
-      self._reset_interactive_timeout()
+      self._drive_changed(began=bool(ui_state.started))
     self._display_started = bool(ui_state.started)
 
     # do initial reset
@@ -705,8 +712,9 @@ class Device:
     if not self._awake and touched:
       self._wake_touch_active = True
 
-    if (ignition_just_turned_off or (self._display_preferences.enabled and ignition_changed) or
-        touched):
+    if ignition_just_turned_off or (self._display_preferences.enabled and ignition_changed):
+      self._drive_changed(began=self._ignition)
+    if touched:
       self._reset_interactive_timeout()
 
     road_changed = ui_state.started != self._screen_off_started
@@ -723,26 +731,27 @@ class Device:
       self._reset_interactive_timeout()
     now = time.monotonic()
     minutes_timer = ui_state.started and self._display_preferences.turn_off_screen and self._display_preferences.screen_off_minutes > 0
-    if minutes_timer:
-      action_changed = self._screen_action_changed(drive_state)
-      if road_changed or action_changed or (
-        drive_state is not None and drive_state.alertStatus == log.SelfdriveState.AlertStatus.userPrompt
-      ):
-        self._onroad_screen_off_at = now + 60 * self._display_preferences.screen_off_minutes
+    if ui_state.started and self._display_preferences.turn_off_screen and self._display_preferences.wakes:
+      engagement, alert = self._screen_action_changed(drive_state)
+      alert |= drive_state is not None and drive_state.alertStatus == log.SelfdriveState.AlertStatus.userPrompt
+      action = self._screen_wake.update(ui_state, self._display_preferences, now, engagement=engagement, alert=alert)
+      # Only the screen: menus still close on their own timeout.
+      if action == TURN_ON:
+        self._onroad_screen_off_at = now + (60 * self._display_preferences.screen_off_minutes or self.interactive_timeout)
+      elif action == TURN_OFF:
+        self._onroad_screen_off_at = now
     else:
       self._screen_drive_state = self._screen_axes = None
-    if (ui_state.started and self._display_preferences.turn_off_screen and self._display_preferences.wakes and
-        self._screen_wake.update(ui_state, self._display_preferences, now)):
-      # Only the screen: menus still close on their own timeout.
-      self._onroad_screen_off_at = now + (60 * self._display_preferences.screen_off_minutes or self.interactive_timeout)
+      self._screen_wake.reset()
     interaction_timeout = now > self._interaction_time
     if interaction_timeout and not self._prev_timed_out:
       for callback in self._interactive_timeout_callbacks:
         callback()
     self._prev_timed_out = interaction_timeout
 
-    screen_timeout = now >= self._onroad_screen_off_at and (
-      self._override_interactive_timeout is None if minutes_timer else interaction_timeout)
+    # A condition may end the timer early, but never while the screen is in use.
+    screen_timeout = now >= self._onroad_screen_off_at and interaction_timeout and (
+      self._override_interactive_timeout is None or not minutes_timer)
     auto_screen_off = ui_state.started and self._display_preferences.turn_off_screen and screen_timeout and not critical and not gpu_loading
     self._set_awake(not self._screen_off and not auto_screen_off and (ui_state.started or not interaction_timeout or PC),
                     after_frame=self.defer_ignition_wake and self._ignition and not critical)
@@ -753,19 +762,24 @@ class Device:
         self._wake_touch_active = False
       gui_app.mouse_events.clear()
 
-  def _screen_action_changed(self, drive_state) -> bool:
-    changed = False
+  def _screen_action_changed(self, drive_state) -> tuple[bool, bool]:
+    """Whether openpilot's engagement, and whether the alert on screen, just changed."""
+    engagement = alert = False
     if drive_state is not None:
-      action = (drive_state.state.raw, drive_state.active, drive_state.alertType)
-      changed = self._screen_drive_state is not None and action != self._screen_drive_state
+      shown = drive_state.alertType if drive_state.alertSize != log.SelfdriveState.AlertSize.none else ""
+      action = (shown, drive_state.state.raw, drive_state.active, drive_state.alertType)
+      if self._screen_drive_state is not None:
+        alert = shown != self._screen_drive_state[0]
+        # An alert that is only a chime reports engagement.
+        engagement = action[1:3] != self._screen_drive_state[1:3] or not alert and action != self._screen_drive_state
       self._screen_drive_state = action
     sm = ui_state.sm
     axis = current_axis(sm, now_ns=time.monotonic_ns()) if sm.valid.get('aolAxisState', False) else None
     if axis is not None:
       axes = (axis.lateralActive, axis.longitudinalActive)
-      changed |= self._screen_axes is not None and axes != self._screen_axes
+      engagement |= self._screen_axes is not None and axes != self._screen_axes
       self._screen_axes = axes
-    return changed
+    return engagement, alert
 
   def finish_display_wake(self) -> None:
     if self._display_wake_pending:

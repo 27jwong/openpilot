@@ -6,10 +6,11 @@ import math
 
 from openpilot.starpilot.ui.display_preferences import (
   AMOUNTS, AUTO, GPU_LOADING, BRIGHTNESS, CUSTOM_KEYS, DISPLAY_SWITCHES, KEYS, MASTER, RETAIN_CAMERA_SATURATION,
-  SCREEN_OFF, SCREEN_OFF_DESCRIPTION, SCREEN_OFF_MINUTES, WAKE_CONFIDENCE, WAKE_KEYS, WAKE_PEDALS, WAKE_SPEED, WAKE_STEERING,
-  WAKE_TURN_SIGNAL, default_value, read_choice,
+  SCREEN_OFF, SCREEN_OFF_DESCRIPTION, SCREEN_OFF_MINUTES, WAKE_ACTIONS, WAKE_ALERTS, WAKE_CONFIDENCE, WAKE_CONFIDENCE_ACTION,
+  WAKE_DRIVE_END, WAKE_DRIVE_START, WAKE_ENGAGEMENT, WAKE_KEYS, WAKE_PEDALS, WAKE_SPEED, WAKE_SPEED_ACTION, WAKE_STEERING,
+  WAKE_THRESHOLDS, WAKE_TURN_SIGNAL, default_value, read_choice,
 )
-from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
+from openpilot.starpilot.ui.feature_settings_state import SCREEN_ACTIONS, FeatureRow, FeatureSettingsRequest, FeatureSettingsState
 from openpilot.starpilot.ui.presentation import Profile
 
 
@@ -21,23 +22,38 @@ LABELS = {
   "ScreenTimeoutOnroad": "Driving Interaction Timeout",
   SCREEN_OFF: "Turn Off Comma Screen",
   SCREEN_OFF_MINUTES: "On-Road Screen Off Timer",
-  WAKE_STEERING: "Wake on Steering Override",
-  WAKE_PEDALS: "Wake on Pedal Override",
-  WAKE_TURN_SIGNAL: "Wake on Turn Signal",
-  WAKE_CONFIDENCE: "Wake Below Model Confidence",
-  WAKE_SPEED: "Wake Below Speed",
+  WAKE_DRIVE_START: "Drive Starts",
+  WAKE_DRIVE_END: "Drive Ends",
+  WAKE_ENGAGEMENT: "Engagement Changes",
+  WAKE_ALERTS: "New Alerts",
+  WAKE_STEERING: "Steering Override",
+  WAKE_PEDALS: "Pedal Override",
+  WAKE_TURN_SIGNAL: "Turn Signal",
+  WAKE_CONFIDENCE_ACTION: "Low Model Confidence",
+  WAKE_CONFIDENCE: "Model Confidence Below",
+  WAKE_SPEED_ACTION: "Low Speed",
+  WAKE_SPEED: "Speed Below",
   GPU_LOADING: "Keep Screen On While eGPU Loads",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
 }
 WAKE_REASONS = {
+  WAKE_DRIVE_START: "When you start the car.",
+  WAKE_DRIVE_END: "When you turn the car off.",
+  WAKE_ENGAGEMENT: "When openpilot or Always On Lateral engages or disengages.",
+  WAKE_ALERTS: "When an alert appears or changes. Red alerts always turn the screen on.",
   WAKE_STEERING: "When you steer while openpilot is steering.",
   WAKE_PEDALS: "Gas or brake while openpilot or cruise controls speed.",
   WAKE_TURN_SIGNAL: "While a turn signal is on.",
-  WAKE_CONFIDENCE: "While the confidence ball is below this: yellow is under 50%, red under 20%. 0% is off.",
-  WAKE_SPEED: "While you drive slower than this. 0 is off.",
+  WAKE_CONFIDENCE_ACTION: "While the confidence ball is below the level you choose.",
+  WAKE_CONFIDENCE: "The ball is yellow under 50% and red under 20%.",
+  WAKE_SPEED_ACTION: "While you drive slower than the speed you choose.",
+  WAKE_SPEED: "Uses the speed on your dash.",
 }
+WAKE_TITLE = "Screen On/Off Conditions"
+WAKE_SUBTITLE = "What turns the driving screen on or off. A tap or a red alert always turns it on."
 WAKE_PAGE = "display:wake"
 AUTO_PREFIX = "display:auto:"
+ACTION_CHOICES = (SCREEN_ACTIONS[2], SCREEN_ACTIONS[0], SCREEN_ACTIONS[1])  # off, no effect, on
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, *WAKE_KEYS, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 BRIGHTNESS_CHOICES = ("Auto",) + tuple(f"{number}%" for number in range(5, 101))
 TIMEOUT_CHOICES = tuple(f"{number} s" for number in range(5, 61, 5))
@@ -50,17 +66,25 @@ def _display(key: str, value: int | None, valid: bool, unsupported: bool) -> str
     return "Invalid saved choice"
   if key in DISPLAY_SWITCHES:
     return "On" if value else "Off"
+  if key in WAKE_ACTIONS:
+    return SCREEN_ACTIONS[value]
   if key in BRIGHTNESS:
     return "Auto" if value == AUTO else str(value)
   return str(value)
 
 
+def wake_rows(rows: tuple[FeatureRow, ...]) -> tuple[FeatureRow, ...]:
+  """The conditions, without the threshold of one that has no effect."""
+  idle = {row.key for row in rows if row.value == SCREEN_ACTIONS[0]}
+  return tuple(row for row in rows if row.key in WAKE_KEYS and WAKE_THRESHOLDS.get(row.key) not in idle)
+
+
 def nest_wake_rows(rows: tuple[FeatureRow, ...]) -> tuple[FeatureRow, ...]:
-  """For the large display page: one row that opens the wake conditions, in place of all of them."""
-  on = sum(row.key in WAKE_KEYS and (row.value == "On" or row.value.isdigit() and row.value != "0") for row in rows)
+  """For the large display page: one row that opens the conditions, in place of all of them."""
+  used = sum(row.key in WAKE_ACTIONS and row.value in SCREEN_ACTIONS[1:] for row in rows)
   sleeps = any(row.key == SCREEN_OFF and row.value == "On" for row in rows)
-  entry = FeatureRow("", "Wake Conditions", f"{on} on" if on else "Off", page=WAKE_PAGE, available=True,
-                     reason="What else wakes the sleeping screen." if sleeps else "Requires Turn Off Comma Screen.")
+  entry = FeatureRow("", WAKE_TITLE, f"{used} in use" if used else "None in use", page=WAKE_PAGE, available=True,
+                     reason="What turns the driving screen on or off." if sleeps else "Requires Turn Off Comma Screen.")
   return tuple(entry if row.key == WAKE_KEYS[0] else row for row in rows if row.key not in WAKE_KEYS[1:])
 
 
@@ -107,19 +131,22 @@ class DisplayOwner:
       else:
         reason = ""
       boolean = key in DISPLAY_SWITCHES
-      repair = "Off" if boolean else "0 min" if key == SCREEN_OFF_MINUTES else "0" if key in AMOUNTS else "Auto" if key in BRIGHTNESS else \
+      three_way = key in WAKE_ACTIONS
+      repair = "Off" if boolean else SCREEN_ACTIONS[default_value(key, large=large)] if three_way else "0 min" if key == SCREEN_OFF_MINUTES else \
+        str(default_value(key, large=large)) if key in AMOUNTS else "Auto" if key in BRIGHTNESS else \
         "30 s" if key == "ScreenTimeout" else "10 s" if large else "5 s"
       dependencies = (() if key in INDEPENDENT else tuple((name, saved[name].raw) for name in CUSTOM_KEYS) if key == MASTER else
                       ((MASTER, master.raw),))
-      editable = parked and choice.readable and (boolean or key in AMOUNTS or master.valid and master.value == 1 or not valid)
-      numeric = valid and not boolean and choice.value != AUTO
+      editable = parked and choice.readable and (boolean or key in INDEPENDENT or master.valid and master.value == 1 or not valid)
+      switch = boolean or three_way
+      numeric = valid and not switch and choice.value != AUTO
       rows.append(FeatureRow(key, LABELS[key], value, source=choice.raw,
-                             choices=("Off", "On") if boolean else
+                             choices=("Off", "On") if boolean else ACTION_CHOICES if three_way else
                                      (("Auto",) if numeric else BRIGHTNESS_CHOICES) if key in BRIGHTNESS else (),
-                             step=(AMOUNTS[key][0] if key in AMOUNTS else 1.0 if key in BRIGHTNESS else 5.0) if valid and not boolean else 0.0,
-                             minimum=0.0 if key in AMOUNTS else 5.0,
-                             maximum=AMOUNTS[key][1] if key in AMOUNTS else 100.0 if key in BRIGHTNESS else 60.0,
-                             unit=units.get(key, "s") if valid and not boolean else "",
+                             step=(AMOUNTS[key][0] if key in AMOUNTS else 1.0 if key in BRIGHTNESS else 5.0) if valid and not switch else 0.0,
+                             minimum=AMOUNTS[key][1] if key in AMOUNTS else 5.0,
+                             maximum=AMOUNTS[key][2] if key in AMOUNTS else 100.0 if key in BRIGHTNESS else 60.0,
+                             unit=units.get(key, "s") if valid and not switch else "",
                              available=editable, reason=reason,
                              repair_value=repair if not valid and choice.readable else "",
                              dependencies=dependencies))
@@ -129,6 +156,9 @@ class DisplayOwner:
                                repair_value="Auto", dependencies=((MASTER, master.raw),)))
     defaults = {key: ('Off' if key in DISPLAY_SWITCHES else 'Auto' if key in BRIGHTNESS else str(default_value(key, large=large)))
                 for key in KEYS}
+    defaults |= {key: SCREEN_ACTIONS[default_value(key, large=large)] for key in WAKE_ACTIONS}
+    if saved[SCREEN_OFF_MINUTES].value:  # Until chosen, these two restart the timer.
+      defaults |= dict.fromkeys((WAKE_ENGAGEMENT, WAKE_ALERTS), SCREEN_ACTIONS[1])
     rows = tuple(replace(row, default_value=defaults[row.key]) if row.key in defaults else row for row in rows)
     return FeatureSettingsState(page="display", title="Display", subtitle="Saved brightness and interaction timing.",
                                 rows=tuple(rows), parked=parked)
@@ -143,6 +173,10 @@ class DisplayOwner:
       if request.value not in ("Off", "On"):
         return False
       desired = int(request.value == "On")
+    elif key in WAKE_ACTIONS:
+      if request.value not in SCREEN_ACTIONS:
+        return False
+      desired = SCREEN_ACTIONS.index(request.value)
     elif key in BRIGHTNESS:
       if request.value == "Auto":
         desired = AUTO
@@ -159,8 +193,8 @@ class DisplayOwner:
         number = float(request.value.removesuffix(" min"))
       except ValueError:
         return False
-      step, maximum = AMOUNTS[key]
-      if not number.is_integer() or number % step or not 0 <= number <= maximum:
+      step, minimum, maximum = AMOUNTS[key]
+      if not number.is_integer() or number % step or not minimum <= number <= maximum:
         return False
       desired = int(number)
     else:

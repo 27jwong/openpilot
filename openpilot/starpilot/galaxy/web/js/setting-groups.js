@@ -11,8 +11,8 @@ const CARDS = {
     card("driving", "Driving Screen & Indicators", "bi-window-fullscreen", ["CameraView", "DriverCamera", "HideLeadMarker", "LeadInfo",
       "ShowBrakeStatus", "WheelBrakeLights", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget", "HidePersonalityAlerts"]),
     // Before Border & Motion: a page starts with its first collapsible card open.
-    card("wake", "Wake Conditions", "bi-alarm", ["ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal", "ScreenWakeConfidence",
-      "ScreenWakeSpeed"], { collapsed: true, desc: "What else wakes the screen that Turn Off Comma Screen turned off." }),
+    card("wake", "Screen On/Off Conditions", "bi-alarm", ["ScreenWake*"],
+      { collapsed: true, desc: "What turns the driving screen on or off. On lasts as long as the condition; off happens once, when it starts. A tap or a red alert always turns the screen on." }),
     card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
       { collapsed: true, desc: "Colored border signals and how much they animate." }),
   ],
@@ -62,8 +62,9 @@ const CARDS = {
 const CHILDREN = {
   display: [
     ["StarPilotDisplayPreferencesEnabled", "Off", ["ScreenBrightness", "ScreenBrightnessOnroad", "ScreenTimeout", "ScreenTimeoutOnroad"]],
-    ["TurnOffCommaScreen", "Off", ["OnroadScreenOffMinutes", "ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal",
-      "ScreenWakeConfidence", "ScreenWakeSpeed"]],
+    ["ScreenWakeConfidenceAction", "No Effect", ["ScreenWakeConfidence"]],
+    ["ScreenWakeSpeedAction", "No Effect", ["ScreenWakeSpeed"]],
+    ["TurnOffCommaScreen", "Off", ["OnroadScreenOffMinutes", "ScreenWake*"]],
     ["SeeThroughScreen", "Off", ["SeeThroughScreen:*"]],
     ["HideLeadMarker", "Off", ["LeadInfo"]],
     ["DisableBorderAnimations", "On", ["ReduceBorderAnimations"]],
@@ -99,7 +100,8 @@ function anchorId(rows, index) {
 
 export function settingParent(page, rows, index) {
   const id = anchorId(rows, index)
-  const rule = id && CHILDREN[page]?.find(([, , ids]) => matches(ids, id))
+  const rules = id && CHILDREN[page]?.filter(([, , ids]) => matches(ids, id)) || []
+  const rule = rules.find(([parentId, off]) => rows.some(row => row.id === parentId && row.value === off)) || rules[0]
   const parent = rule && rows.find(row => row.id === rule[0])
   if (!parent) return null
   // Keep a row that needs repair, or one that works while its parent is blocked: it may be what unblocks it.

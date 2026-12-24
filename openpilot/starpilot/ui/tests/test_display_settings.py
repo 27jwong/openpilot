@@ -12,7 +12,7 @@ import unittest
 from openpilot.common.params import Params
 from openpilot.starpilot.ui import display_compact
 from openpilot.starpilot.ui.display_owner import DisplayOwner, WAKE_PAGE
-from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, WAKE_KEYS, read_choice, read_preferences
+from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, WAKE_ACTIONS, WAKE_KEYS, read_choice, read_preferences
 from openpilot.starpilot.ui.feature_settings_state import (
   FEATURE_CONTROL_LEFT, FEATURE_CONTROL_RIGHT, FEATURE_ROW_HEIGHT, FEATURE_VISIBLE_ROWS,
   FeatureInput, FeatureSettingsRequest, feature_page_rows, feature_row_top, row_change,
@@ -247,8 +247,11 @@ class DisplaySettingsTests(unittest.TestCase):
     steps = {"ScreenBrightness": ("25", "26"), "ScreenBrightnessOnroad": ("25", "26"),
              "ScreenTimeout": ("15", "20"), "ScreenTimeoutOnroad": ("15", "20"),
              "OnroadScreenOffMinutes": ("5", "6"), "ScreenWakeConfidence": ("20", "25"), "ScreenWakeSpeed": ("25", "30"),
+             **dict.fromkeys(WAKE_ACTIONS, ("No Effect", "Turn Screen On")),
              HOURS: ("6 h", "7 h"), VOLTS: ("12.0 V", "12.1 V")}
     self.assertEqual(set(SYSTEM_PRESETS), set(steps))
+    for key in ("ScreenWakeConfidenceAction", "ScreenWakeSpeedAction"):  # A threshold is hidden while its condition has no effect.
+      self.params.put(key, 1, block=True)
     def fake_dialog(_question, _button, callback):
       return NS(callback=callback)
     with patch("openpilot.starpilot.ui.runtime_app.gui_app.push_widget") as pushed, \
@@ -382,28 +385,65 @@ class DisplaySettingsTests(unittest.TestCase):
     self.assertFalse(prefs.turn_off_screen)
     self.assertEqual(prefs.screen_off_minutes, 3)
 
-  def test_wake_conditions_are_off_by_default_and_independent_of_custom_display(self):
-    self.assertFalse(read_preferences(self.params, large=True).wakes)
-    for key, field in (("ScreenWakeSteering", "wake_steering"), ("ScreenWakePedals", "wake_pedals"), ("ScreenWakeTurnSignal", "wake_turn_signal")):
+  def test_each_condition_turns_the_screen_on_or_off_or_has_no_effect(self):
+    before = read_preferences(self.params, large=True)
+    self.assertFalse(before.wakes)
+    self.assertEqual((before.wake_drive_start, before.wake_drive_end), (1, 1))
+    fields = dict(zip(WAKE_ACTIONS, ("wake_drive_start", "wake_drive_end", "wake_engagement", "wake_alerts", "wake_steering", "wake_pedals",
+                                     "wake_turn_signal", "wake_confidence_action", "wake_speed_action"), strict=True))
+    for key, field in fields.items():
       row = self.row(key)
-      self.assertEqual((row.value, row.default_value, row.choices, row.available), ("Off", "Off", ("Off", "On"), True))
+      default = "Turn Screen On" if "Drive" in key else "No Effect"
+      self.assertEqual((row.value, row.default_value, row.choices, row.available),
+                       (default, default, ("Turn Screen Off", "No Effect", "Turn Screen On"), True))
+      for invalid in ("On", "Off", "2", ""):
+        self.assertFalse(self.owner.apply(FeatureSettingsRequest(key, row.source, invalid)))
+      for saved, value in ((2, "Turn Screen Off"), (0, "No Effect"), (1, "Turn Screen On")):
+        self.assertTrue(self.owner.apply(FeatureSettingsRequest(key, self.row(key).source, value)))
+        self.assertEqual(getattr(read_preferences(self.params, large=False), field), saved)
+        self.assertEqual(self.row(key).value, value)
+      Path(self.params.get_param_path(key)).write_bytes(b"3")
+      self.assertEqual(getattr(read_preferences(self.params, large=False), field), int("Drive" in key))
+      self.assertEqual(self.row(key).repair_value, default)
       self.assertTrue(self.owner.apply(self.request(key)))
-      self.assertTrue(getattr(read_preferences(self.params, large=False), field))
-      Path(self.params.get_param_path(key)).write_bytes(b"2")
-      self.assertFalse(getattr(read_preferences(self.params, large=False), field))
-      self.assertEqual(self.row(key).repair_value, "Off")
-    for key, field, maximum, unit in (("ScreenWakeConfidence", "wake_confidence", 95, "%"), ("ScreenWakeSpeed", "wake_speed", 120, "mph")):
+    self.assertFalse(read_preferences(self.params, large=True).enabled)
+
+  def test_thresholds(self):
+    for key, field, default, maximum, unit in (("ScreenWakeConfidence", "wake_confidence", 20, 95, "%"),
+                                               ("ScreenWakeSpeed", "wake_speed", 5, 120, "mph")):
       row = self.row(key)
-      self.assertEqual((row.value, row.default_value, row.minimum, row.maximum, row.step, row.unit), ("0", "0", 0, maximum, 5, unit))
-      for invalid in ("-5", "7", str(maximum + 5), "2.5", "nan", "inf", "On"):
+      self.assertEqual((row.value, row.default_value, row.minimum, row.maximum, row.step, row.unit),
+                       (str(default), str(default), 5, maximum, 5, unit))
+      for invalid in ("-5", "0", "7", str(maximum + 5), "2.5", "nan", "inf", "On"):
         self.assertFalse(self.owner.apply(FeatureSettingsRequest(key, row.source, invalid)))
       self.assertTrue(self.owner.apply(FeatureSettingsRequest(key, row.source, "25.0")))  # Galaxy sends decimals.
       self.assertEqual(getattr(read_preferences(self.params, large=True), field), 25)
       Path(self.params.get_param_path(key)).write_bytes(b"7")
-      self.assertEqual(getattr(read_preferences(self.params, large=True), field), 0)
       self.assertTrue(self.owner.apply(self.request(key)))
-      self.assertEqual(self.row(key).value, "0")
-    self.assertFalse(read_preferences(self.params, large=True).enabled)
+      self.assertEqual(self.row(key).value, str(default))
+
+  def test_choices_saved_when_these_were_switches_keep_working(self):
+    for key in ("ScreenWakeSteering", "ScreenWakePedals", "ScreenWakeTurnSignal"):
+      Path(self.params.get_param_path(key)).write_bytes(b"1")
+      self.assertEqual(self.row(key).value, "Turn Screen On")
+    for key, saved in (("ScreenWakeConfidence", 25), ("ScreenWakeSpeed", 0)):
+      self.params.put(key, saved, block=True)
+    prefs = read_preferences(self.params, large=True)
+    self.assertEqual((prefs.wake_steering, prefs.wake_pedals, prefs.wake_turn_signal), (1, 1, 1))
+    self.assertEqual((prefs.wake_confidence_action, prefs.wake_confidence), (1, 25))
+    self.assertEqual(prefs.wake_speed_action, 0)  # 0 was off.
+    self.assertEqual((self.row("ScreenWakeSpeedAction").value, self.row("ScreenWakeSpeed").value), ("No Effect", "5"))
+    self.params.put("ScreenWakeConfidenceAction", 0, block=True)
+    self.assertEqual(read_preferences(self.params, large=True).wake_confidence_action, 0)
+
+  def test_engagement_and_alerts_follow_the_screen_off_timer_until_chosen(self):
+    keys = ("ScreenWakeEngagement", "ScreenWakeAlerts")
+    for minutes, value in ((0, "No Effect"), (3, "Turn Screen On")):
+      self.params.put("OnroadScreenOffMinutes", minutes, block=True)
+      self.assertEqual([(self.row(key).value, self.row(key).default_value) for key in keys], [(value, value)] * 2)
+      self.assertEqual(read_preferences(self.params, large=True).wake_alerts, int(minutes > 0))
+    self.params.put("ScreenWakeAlerts", 0, block=True)
+    self.assertEqual([self.row(key).value for key in keys], ["Turn Screen On", "No Effect"])
 
   def test_wake_rows_name_the_switch_they_need_and_the_drivers_speed_unit(self):
     self.assertTrue(all(self.row(key).reason == "Requires Turn Off Comma Screen." for key in WAKE_KEYS))
@@ -411,13 +451,13 @@ class DisplaySettingsTests(unittest.TestCase):
     self.assertFalse(any("Requires" in self.row(key).reason for key in WAKE_KEYS))
     session = self.large_session()
     session.display_page = WAKE_PAGE
+    self.assertEqual(tuple(row.key for row in session.system_snapshot().rows), WAKE_ACTIONS)  # Unused thresholds are hidden.
+    self.params.put("ScreenWakeSpeedAction", 2, block=True)
     self.params.put("ScreenWakeSpeed", 25, block=True)
     for metric, text in ((False, "25 mph"), (True, "25 km/h")):
       self.params.put_bool("IsMetric", metric, block=True)
       row = next(row for row in session.system_snapshot().rows if row.key == "ScreenWakeSpeed")
       self.assertEqual(value_text(row), text)
-    self.params.put("ScreenWakeSpeed", 0, block=True)
-    self.assertEqual(value_text(next(row for row in session.system_snapshot().rows if row.key == "ScreenWakeSpeed")), "Off")
 
   def test_wake_conditions_open_from_one_row_and_back_returns_to_it(self):
     for expanded in (True, False):
@@ -432,11 +472,11 @@ class DisplaySettingsTests(unittest.TestCase):
       self.assertTrue(self.touch(session, display, (FEATURE_CONTROL_LEFT, feature_row_top(display) + (index - scroll) * FEATURE_ROW_HEIGHT,
                                                    FEATURE_CONTROL_RIGHT - FEATURE_CONTROL_LEFT, FEATURE_ROW_HEIGHT)))
       wake = snapshot()
-      self.assertEqual((wake.title, wake.parent_title, wake.scroll), ("Wake Conditions", "Custom Display Settings", 0))
-      self.assertEqual(tuple(row.key for row in wake.rows), WAKE_KEYS)
+      self.assertEqual((wake.title, wake.parent_title, wake.scroll), ("Screen On/Off Conditions", "Custom Display Settings", 0))
+      self.assertEqual(tuple(row.key for row in wake.rows), WAKE_ACTIONS)
       session._display_ui(FeatureUiAction("open", wake.rows[-1]))
-      self.assertEqual((snapshot().title, snapshot().parent_title), ("Wake Below Speed", "Wake Conditions"))
-      for title, position in (("Wake Conditions", 0), ("Custom Display Settings", scroll), ("System", 0)):
+      self.assertEqual((snapshot().title, snapshot().parent_title), ("Low Speed", "Screen On/Off Conditions"))
+      for title, position in (("Screen On/Off Conditions", 0), ("Custom Display Settings", scroll), ("System", 0)):
         session._emit(ShellRequest("settings", SettingsAction(SettingsActionKind.CLOSE)))
         self.assertEqual((snapshot().title, session.display_scroll), (title, position))
 
@@ -447,15 +487,17 @@ class DisplaySettingsTests(unittest.TestCase):
       row = next(row for row in session.system_snapshot().rows if row.page == WAKE_PAGE)
       self.assertTrue(row.available)
       return row.value, row.reason
-    self.assertEqual(shown(), ("Off", "Requires Turn Off Comma Screen."))
+    self.assertEqual(shown(), ("2 in use", "Requires Turn Off Comma Screen."))  # The start and end of a drive.
     self.params.put_bool(SCREEN_OFF, True, block=True)
-    self.assertEqual(shown(), ("Off", "What else wakes the sleeping screen."))
-    self.params.put_bool("ScreenWakePedals", True, block=True)
+    self.assertEqual(shown(), ("2 in use", "What turns the driving screen on or off."))
+    self.params.put("ScreenWakePedals", 2, block=True)
     self.params.put("ScreenWakeConfidence", 20, block=True)
-    self.params.put("ScreenWakeSpeed", 0, block=True)
-    self.assertEqual(shown()[0], "2 on")
-    Path(self.params.get_param_path("ScreenWakeConfidence")).write_bytes(b"bad")  # Off while driving, too.
-    self.assertEqual(shown()[0], "1 on")
+    self.assertEqual(shown()[0], "4 in use")
+    Path(self.params.get_param_path("ScreenWakePedals")).write_bytes(b"bad")  # No effect while driving, too.
+    self.assertEqual(shown()[0], "3 in use")
+    for key in WAKE_ACTIONS:
+      self.params.put(key, 0, block=True)
+    self.assertEqual(shown()[0], "None in use")
 
   def test_retain_camera_saturation_is_off_by_default_and_independent(self):
     key = RETAIN_CAMERA_SATURATION

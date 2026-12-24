@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui import ui_state as module
 from openpilot.system.ui.lib.application import MouseEvent, MousePos
-from openpilot.starpilot.ui.display_preferences import SCREEN_OFF, SCREEN_OFF_MINUTES, read_preferences
+from openpilot.starpilot.ui.display_preferences import SCREEN_OFF, SCREEN_OFF_MINUTES, WAKE_ACTIONS, read_preferences
 
 
 class DisplayDeviceTests(unittest.TestCase):
@@ -272,7 +272,7 @@ class DisplayDeviceTests(unittest.TestCase):
     self.params.put(SCREEN_OFF_MINUTES, 1, block=True)
     self.state.started = self.state.ignition = True
     status = module.log.SelfdriveState.AlertStatus
-    state = NS(state=NS(raw=0), active=False, alertType="", alertStatus=status.normal)
+    state = NS(state=NS(raw=0), active=False, alertType="", alertStatus=status.normal, alertSize=None)
     axis = NS(lateralActive=False, longitudinalActive=False)
 
     class Messages(dict):
@@ -323,9 +323,9 @@ class DisplayDeviceTests(unittest.TestCase):
 
   def test_wake_condition_holds_the_screen_then_the_usual_timer_runs_without_delaying_menus(self):
     status = module.log.SelfdriveState.AlertStatus
-    state = NS(state=NS(raw=0), active=False, enabled=False, alertType="", alertStatus=status.normal)
+    state = NS(state=NS(raw=0), active=False, enabled=False, alertType="", alertStatus=status.normal, alertSize=None)
     car = NS(vEgo=20., vEgoCluster=20., leftBlinker=False, rightBlinker=False, steeringPressed=False, gasPressed=False, brakePressed=False,
-             cruiseState=NS(enabled=False))
+             regenBraking=False, cruiseState=NS(enabled=False))
 
     class Messages(dict):
       valid = alive = {"selfdriveState": True, "carState": True}
@@ -367,6 +367,100 @@ class DisplayDeviceTests(unittest.TestCase):
           self.assertTrue(at(402.))
           state.alertStatus = status.normal
           car.leftBlinker = False
+
+  def driving_screen(self, **saved):
+    """A drive whose screen has already turned off by itself; at(time) says whether it is on."""
+    status, size = module.log.SelfdriveState.AlertStatus, module.log.SelfdriveState.AlertSize
+    drive = NS(state=NS(raw=0), active=False, enabled=False, alertType="", alertStatus=status.normal, alertSize=size.none)
+    car = NS(vEgo=20., vEgoCluster=20., leftBlinker=False, rightBlinker=False, steeringPressed=False, gasPressed=False, brakePressed=False,
+             regenBraking=False, cruiseState=NS(enabled=False))
+
+    class Messages(dict):
+      valid = alive = {"selfdriveState": True, "carState": True}
+
+    self.state.sm = Messages(selfdriveState=drive, carState=car)
+    self.state.is_metric = self.state.has_longitudinal_control = False
+    self.state.started = self.state.ignition = True
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    for key, value in saved.items():
+      self.params.put(key, value, block=True)
+    self.device = module.Device()
+    guards = [patch.object(self.device, "_start_brightness_thread"), patch.object(module.gui_app, "_mouse_events", []),
+              patch.object(module.gui_app, "set_should_render"), patch.object(module, "PC", False)]
+    clock_guard = patch.object(module.time, "monotonic", return_value=100.)
+    clock = clock_guard.start()
+    self.addCleanup(clock_guard.stop)
+    for guard in guards:
+      guard.start()
+      self.addCleanup(guard.stop)
+
+    def at(now, tap=False):
+      clock.return_value = now
+      module.gui_app.mouse_events[:] = [MouseEvent(MousePos(0., 0.), 0, True, False, True, now)] if tap else []
+      self.device.update()
+      return self.device.awake
+    return at, drive, car
+
+  def test_a_condition_turns_the_screen_off_early_but_not_while_it_is_in_use(self):
+    at, _, car = self.driving_screen(OnroadScreenOffMinutes=5, ScreenWakeSpeedAction=2, ScreenWakeSpeed=5)
+    self.assertTrue(at(100.))
+    self.assertTrue(at(120.))
+    car.vEgoCluster = 0.01
+    self.assertFalse(at(121.))
+    self.assertTrue(at(130., tap=True))  # Still slow: a tap keeps its full time.
+    self.assertTrue(at(429.))
+    self.assertFalse(at(431.))
+    car.vEgoCluster = 20.
+    self.assertFalse(at(432.))
+    self.assertTrue(at(440., tap=True))
+    car.vEgoCluster = 0.01
+    self.assertTrue(at(445.))
+    self.assertFalse(at(451.))
+
+  def test_engagement_and_alerts_are_separate_choices_and_red_alerts_always_win(self):
+    status, size = module.log.SelfdriveState.AlertStatus, module.log.SelfdriveState.AlertSize
+    at, drive, _ = self.driving_screen(OnroadScreenOffMinutes=1, ScreenWakeEngagement=2, ScreenWakeAlerts=1)
+    self.assertTrue(at(100.))
+    self.assertTrue(at(115.))
+    drive.state.raw, drive.active, drive.alertType = 1, True, "enable/buttonEnable"  # A chime, no text.
+    self.assertFalse(at(116.))
+    drive.alertType, drive.alertSize = "laneChange", size.small
+    self.assertTrue(at(120.))
+    self.assertFalse(at(181.))
+    self.params.put("ScreenWakeAlerts", 0, block=True)
+    self.assertFalse(at(183.))
+    drive.alertType, drive.alertStatus = "steerSaturated", status.userPrompt
+    self.assertFalse(at(184.))
+    self.params.put("ScreenWakeAlerts", 2, block=True)
+    drive.alertType, drive.alertStatus = "takeover", status.critical
+    self.assertTrue(at(186.))
+    self.assertTrue(at(200.))
+
+  def test_all_conditions_without_effect_leave_only_the_timer_taps_and_red_alerts(self):
+    at, drive, car = self.driving_screen(OnroadScreenOffMinutes=1, **dict.fromkeys(WAKE_ACTIONS, 0))
+    self.assertTrue(at(100.))
+    drive.state.raw, drive.active, car.leftBlinker, car.vEgoCluster = 1, True, True, 0.01
+    self.assertTrue(at(159.))
+    self.assertFalse(at(161.))
+    drive.state.raw, drive.active = 0, False
+    self.assertFalse(at(162.))
+    self.assertTrue(at(170., tap=True))
+
+  def test_the_start_and_end_of_a_drive_can_leave_or_darken_the_screen(self):
+    for action, wakes, stays in ((1, True, True), (0, False, True), (2, False, False)):
+      with self.subTest(action=action):
+        at, _, _ = self.driving_screen(OnroadScreenOffMinutes=1, ScreenWakeDriveStart=action, ScreenWakeDriveEnd=action)
+        self.assertEqual(at(100.), stays)
+        self.assertFalse(at(165.))
+        self.state.started = self.state.ignition = False
+        self.assertEqual(at(166.), wakes)
+        self.assertFalse(at(200.))
+        self.state.started = self.state.ignition = True
+        self.assertEqual(at(300.), wakes)
+        self.assertTrue(at(301., tap=True))
+        self.state.started = self.state.ignition = False
+        self.assertEqual(at(302.), stays)
+        self.assertTrue(at(303., tap=True))
 
   def test_started_transition_refreshes_saved_profile_without_worker_restart(self):
     self.params.put_bool("StarPilotDisplayPreferencesEnabled", True, block=True)

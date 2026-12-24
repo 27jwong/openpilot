@@ -39,7 +39,8 @@ from openpilot.starpilot.ui.feature_settings_owner import (AGGRESSIVE_COOLING_DE
 from openpilot.starpilot.ui.conditional_feature import confirmation_question as conditional_question
 from openpilot.starpilot.ui.appearance_owner import AppearanceOwner
 from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice
-from openpilot.starpilot.ui.display_owner import AUTO_PREFIX as DISPLAY_AUTO_PREFIX, DisplayOwner, WAKE_PAGE, nest_wake_rows
+from openpilot.starpilot.ui.display_owner import (AUTO_PREFIX as DISPLAY_AUTO_PREFIX, DisplayOwner, WAKE_PAGE, WAKE_SUBTITLE, WAKE_TITLE,
+                                                  nest_wake_rows, wake_rows)
 from openpilot.starpilot.ui.display_preferences import MASTER as DISPLAY_MASTER, WAKE_KEYS
 from openpilot.starpilot.ui.developer_preview import parse_flags, preview_at
 from openpilot.starpilot.ui.power_owner import POWER_KEYS, PowerOwner, confirm_question, power_row_change
@@ -946,15 +947,15 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
       if getattr(self, "display_edit_key", None) is not None:
         row = next(row for row in display_rows + power_rows if row.key == self.display_edit_key)
         return replace(state, page=getattr(self, "display_page", "system"), title=row.label, subtitle=row.reason, rows=(replace(row, page=""),),
-                       parent_title="System" if row.key in POWER_KEYS else "Wake Conditions" if row.key in WAKE_KEYS else "Custom Display Settings",
+                       parent_title="System" if row.key in POWER_KEYS else WAKE_TITLE if row.key in WAKE_KEYS else "Custom Display Settings",
                        editor=True, save_hint="Changes require confirmation" if row.key in POWER_KEYS else state.save_hint)
       if getattr(self, "display_page", "system") == "display":
         from openpilot.starpilot.ui.see_through import with_settings_row
         return replace(display, title="Custom Display Settings", subtitle="Brightness and screen timing.",
                        rows=with_settings_row(nest_wake_rows(display_rows)), parent_title="System")
       if getattr(self, "display_page", "system") == WAKE_PAGE:
-        return replace(display, page=WAKE_PAGE, title="Wake Conditions", subtitle="What else wakes the screen that Turn Off Comma Screen turned off.",
-                       rows=tuple(row for row in display_rows if row.key in WAKE_KEYS), parent_title="Custom Display Settings")
+        return replace(display, page=WAKE_PAGE, title=WAKE_TITLE, subtitle=WAKE_SUBTITLE,
+                       rows=wake_rows(display_rows), parent_title="Custom Display Settings")
       drive = self.drive_state.snapshot()
       drive_row = FeatureRow("drive_state", "Force Drive State", LABELS[drive["mode"]],
                              source=drive["revision"].encode() if drive["revision"] is not None else None,
