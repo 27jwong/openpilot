@@ -500,7 +500,8 @@ def test_motion_since_the_picture(monkeypatch):
   monkeypatch.setattr(st, "ui_state", SimpleNamespace(sm=sm))
   view = st.SeeThrough()
   view._turning = Mock(between=Mock(return_value="turned"))
-  assert view._motion(2.0, 2.1) == (pytest.approx(2.0), "turned")
+  assert view._motion(2.0, 2.07) == (pytest.approx(1.4), "turned")
+  assert view._motion(2.0, 2.1)[0] == view._motion(2.0, 2.05)[0]  # or cars alongside shake: they slide on, then snap back
   messages["carState"].vEgo = 30.0  # highway traffic keeping pace stays where it is; turning still counts
   assert view._motion(2.0, 2.1) == (pytest.approx(0.0), "turned")
   sm.alive = {"carState": False}

@@ -47,6 +47,7 @@ MAX_SILENCE = 1.0  # seconds without selfdriveState
 SHIFT_FADE_SPEEDS = (22.0, 27.0)  # m/s
 SHOWN_LATER = 0.035  # seconds from drawing to the middle of the picture's time on screen (estimated)
 PICTURE_TAKEN = 0.008  # seconds from a camera's start of frame to the lines that matter here, matched to the gyro
+PICTURE_AGE = 0.07  # seconds, on average, from the camera taking a picture to the driver seeing it
 FACE_FOUND = 0.042  # seconds from the cabin camera's start of frame to driverStateV2
 SMOOTH_FPS = 60  # the cameras run at 20, but the newest picture is aimed anew for every screen frame
 PICTURE_SIZE = (540, 270)  # drawn small and stretched: one camera pixel still covers about 5 of these
@@ -338,10 +339,14 @@ class SeeThrough:
     self._failed = True
 
   def _motion(self, taken: float, shown: float) -> tuple[float, np.ndarray]:
-    """How far to move the picture on, and how far the car turned, between the camera taking it and the driver seeing it."""
+    """How far to move the picture on, and how far the car turned, between the camera taking it and the driver seeing it.
+
+    Turning moves everything alike, so it follows every screen frame. Travel does not, and SCENE_DISTANCE is only a guess: following it
+    slid cars alongside, far scenery and drops on the windshield 13 mm sideways at 35 mph and snapped them back with each new picture.
+    """
     sm = ui_state.sm
     speed = sm["carState"].vEgo if sm.alive["carState"] else 0.0
-    return speed * (shown - taken) * np.interp(speed, SHIFT_FADE_SPEEDS, (1.0, 0.0)), self._turning.between(taken, shown)
+    return speed * PICTURE_AGE * np.interp(speed, SHIFT_FADE_SPEEDS, (1.0, 0.0)), self._turning.between(taken, shown)
 
   def _listen(self) -> None:
     if self._sm is None:  # ui_state's is only read 20 times a second
