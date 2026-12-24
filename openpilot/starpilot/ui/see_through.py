@@ -275,7 +275,13 @@ class SeeThrough:
       self._fail()
       return False
 
-  def draw(self, rect: rl.Rectangle, light: float = 1.0) -> None:
+  def prepare(self, light: float = 1.0) -> bool:
+    """Draw the newest picture off-screen, ready for draw(). False when there is none.
+
+    Only between frames: on the comma a frame is itself drawn off-screen, and ending this drawing would cut that one off (all black).
+    """
+    if not self.poll():
+      return False
     try:
       window = self._window
       frame = window.frame
@@ -296,9 +302,15 @@ class SeeThrough:
         window._render_egl(rl.Rectangle(0, 0, frame.width, frame.height), rl.Rectangle(0, 0, width, height))
       finally:
         rl.end_texture_mode()  # or the whole UI would keep drawing in here, unseen
-      rl.draw_texture_pro(self._small.texture, rl.Rectangle(0, 0, width, -height), rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
+      return True
     except Exception:
       self._fail()
+      return False
+
+  def draw(self, rect: rl.Rectangle) -> None:
+    """Show the picture that prepare() has just drawn."""
+    width, height = PICTURE_SIZE
+    rl.draw_texture_pro(self._small.texture, rl.Rectangle(0, 0, width, -height), rect, rl.Vector2(0, 0), 0.0, rl.WHITE)
 
   def draw_asleep(self, width: int, height: int) -> bool:
     """One UI cycle of a sleeping screen, in several smooth frames. False when it is dark and nothing was drawn."""
@@ -307,11 +319,12 @@ class SeeThrough:
     began, frames = time.monotonic(), max(SMOOTH_FPS // gui_app.target_fps, 1)
     rl.set_target_fps(SMOOTH_FPS)
     for _ in range(frames):
+      # At night the camera brightens the road and the backlight stops at 30%, so fade the picture out instead.
+      live = self.prepare(min(max(ui_state.light_sensor, 0.0) / FULL_LIGHT, 1.0))
       rl.begin_drawing()
       rl.clear_background(rl.BLACK)
-      if self.poll():
-        # At night the camera brightens the road and the backlight stops at 30%, so fade the picture out instead.
-        self.draw(rl.Rectangle(0, 0, width, height), min(max(ui_state.light_sensor, 0.0) / FULL_LIGHT, 1.0))
+      if live:
+        self.draw(rl.Rectangle(0, 0, width, height))
       rl.end_drawing()
     rl.set_target_fps(gui_app.target_fps)
     self._cycles += 1
@@ -370,17 +383,20 @@ class SeeThroughSetup(Widget):
     self._farther = self._child(Button("+", lambda: self._move(1)))
     self._recenter = self._child(Button(lambda: tr("Re-center"), lambda: self._save(shift=DEFAULTS["shift"]), font_size=50))
     self._drag_from: MousePos | None = None
+    self._live = False
     self._done = self._child(Button(lambda: tr("Done"), gui_app.pop_widget, button_style=ButtonStyle.PRIMARY))
     device.add_interactive_timeout_callback(self._close)
 
   def show_event(self):
     super().show_event()
     self._read()
+    gui_app.add_render_prepare(self._prepare, self.hide_event)
     device.set_override_interactive_timeout(300)
     live_params(ui_state.params).put_bool("IsDriverViewEnabled", True, block=True)  # runs the cameras while parked
 
   def hide_event(self):
     super().hide_event()
+    gui_app.remove_render_prepare(self._prepare)
     device.set_override_interactive_timeout(None)
     live_params(ui_state.params).put_bool("IsDriverViewEnabled", False, block=True)
 
@@ -419,17 +435,19 @@ class SeeThroughSetup(Widget):
         self._drag_from = None
         self._save()
 
+  def _prepare(self) -> None:
+    if self._drag_from is None and time.monotonic() - self._read_time > 0.5:
+      self._read()  # Galaxy may have changed something
+    see_through.use(self._settings)
+    self._live = see_through.prepare()
+
   def _render(self, rect: rl.Rectangle):
     if ui_state.ignition:  # the cameras running for this page keep the car from going onroad
       self._close()
       return
-    if self._drag_from is None and time.monotonic() - self._read_time > 0.5:
-      self._read()  # Galaxy may have changed something
-    see_through.use(self._settings)
-    live = see_through.poll()
-    if live:
+    if self._live:
       see_through.draw(rect)
-    hint = (tr("camera starting") if not live else tr("Looking for your face") if not see_through.face_seen else
+    hint = (tr("camera starting") if not self._live else tr("Looking for your face") if not see_through.face_seen else
             tr("Choose one eye, close the other, and drag the picture into line. Too small: tap +. Too big: tap -."))
     self._band(rl.Rectangle(rect.x, rect.y, rect.width, 110))
     gui_label(rl.Rectangle(rect.x, rect.y, rect.width, 110), hint, font_size=42, alignment=TextAlignment.CENTER)

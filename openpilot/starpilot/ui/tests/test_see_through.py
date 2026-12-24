@@ -223,15 +223,14 @@ def test_galaxy_offers_it_only_on_the_comma_3_and_3x(monkeypatch, device, offere
 def test_set_up_page_follows_galaxy(monkeypatch):
   monkeypatch.setattr(st, "ui_state", SimpleNamespace(params=SavedSettings({"distance": 70}), ignition=False))
   monkeypatch.setattr(st.time, "monotonic", lambda: now)
-  monkeypatch.setattr(st, "see_through", Mock(poll=Mock(side_effect=InterruptedError)))
+  monkeypatch.setattr(st, "see_through", Mock())
   page = st.SeeThroughSetup.__new__(st.SeeThroughSetup)
   page._drag_from, now = None, 10.0
   page._read()
   st.ui_state.params.saved = {"distance": 90}
   now = 10.6
-  with pytest.raises(InterruptedError):  # far enough: the rest only draws
-    page._render(Mock())
-  assert page._settings["distance"] == 90
+  page._prepare()
+  assert page._settings["distance"] == 90 and st.see_through.use.call_args.args[0]["distance"] == 90
   page._save(eye=1)
   assert st.ui_state.params.saved["distance"] == 90 and st.ui_state.params.saved["eye"] == 1
 
@@ -336,8 +335,10 @@ def test_a_broken_picture_goes_dark_for_good(monkeypatch):
   assert view._failed and not view.ready()
 
 
-def test_a_failed_picture_gives_the_screen_back(monkeypatch):
-  monkeypatch.setattr(st, "rl", rl := Mock())
+@pytest.fixture
+def pictured(monkeypatch):
+  """A see-through view that has a camera picture."""
+  monkeypatch.setattr(st, "rl", Mock())
   monkeypatch.setattr(st, "camera_alignment", lambda: ([0.0, 0.0, 0.0], ROAD))
   monkeypatch.setattr(st.time, "CLOCK_BOOTTIME", 7, raising=False)
   monkeypatch.setattr(st.time, "clock_gettime", lambda _: 2.0, raising=False)
@@ -346,11 +347,71 @@ def test_a_failed_picture_gives_the_screen_back(monkeypatch):
   view._listen = Mock()
   view._motion = lambda taken, shown: (0.0, np.zeros(3))
   view._window = Mock(frame=SimpleNamespace(width=1928, height=1208), client=SimpleNamespace(timestamp_sof=1_900_000_000))
-  view.draw(Mock())
-  assert not view._failed and rl.draw_texture_pro.call_count == 1
-  view._window._render_egl.side_effect = RuntimeError
-  view.draw(Mock())
-  assert view._failed and rl.begin_texture_mode.call_count == rl.end_texture_mode.call_count == 2
+  view.poll = lambda: not view._failed
+  return view
+
+
+def test_a_failed_picture_gives_the_screen_back(pictured):
+  assert pictured.prepare() and not pictured._failed
+  pictured._window._render_egl.side_effect = RuntimeError
+  assert not pictured.prepare() and pictured._failed
+  assert st.rl.begin_texture_mode.call_count == st.rl.end_texture_mode.call_count == 2
+
+
+@pytest.fixture
+def panel(monkeypatch, pictured):
+  """The comma 3X's screen library: a frame is drawn off-screen too, and ending any off-screen drawing leads back to the bare panel,
+  which the finished frame then covers."""
+  state = SimpleNamespace(target="panel", frame=[], shown=[])
+
+  def aim(target):
+    state.target = target
+
+  def begin():
+    state.target, state.frame = "frame", []
+
+  def end():
+    state.target = "panel"
+    state.shown.append(state.frame)
+
+  def drawing(name):
+    return lambda *_, **__: state.frame.append(name) if state.target == "frame" else None
+  rl = st.rl
+  rl.begin_drawing, rl.end_drawing = begin, end
+  rl.Rectangle = lambda x, y, width, height: SimpleNamespace(x=x, y=y, width=width, height=height)
+  rl.begin_texture_mode, rl.end_texture_mode = (lambda _: aim("small")), (lambda: aim("panel"))
+  rl.draw_texture_pro, rl.draw_rectangle_rec = drawing("picture"), drawing("band")
+  monkeypatch.setattr(st, "gui_label", drawing("text"))
+  return state
+
+
+def test_the_picture_reaches_a_sleeping_screen(monkeypatch, panel, pictured):
+  monkeypatch.setattr(st, "gui_app", SimpleNamespace(target_fps=20))
+  monkeypatch.setattr(st, "ui_state", SimpleNamespace(light_sensor=98.0))
+  monkeypatch.setattr(st.device, "sleep_lit", True, raising=False)
+  assert pictured.draw_asleep(2160, 1080)
+  assert panel.shown == [["picture"]] * 3
+
+
+def test_the_picture_and_buttons_reach_the_set_up_page(monkeypatch, panel, pictured):
+  app = application.GuiApplication()
+  monkeypatch.setattr(st, "gui_app", app)
+  monkeypatch.setattr(st, "device", Mock())
+  monkeypatch.setattr(st, "live_params", Mock())
+  monkeypatch.setattr(st, "ui_state", SimpleNamespace(params=SavedSettings(), ignition=False))
+  monkeypatch.setattr(st, "see_through", pictured)
+  page = st.SeeThroughSetup.__new__(st.SeeThroughSetup)
+  page._children, page._drag_from, page._live = [], None, False
+  page._switch = page._eye = page._closer = page._farther = page._recenter = page._done = Mock()
+  page.show_event()
+  for prepare in tuple(app._render_prepare):
+    prepare()
+  st.rl.begin_drawing()
+  page._render(SimpleNamespace(x=0, y=0, width=2160, height=1080))
+  st.rl.end_drawing()
+  assert panel.shown == [["picture", "band", "text", "band", "text"]]
+  page.hide_event()
+  assert not app._render_prepare
 
 
 def test_head_is_held_while_the_face_is_hidden(monkeypatch):
@@ -416,9 +477,9 @@ def test_picture_fades_out_at_night(monkeypatch, reading, light):
   monkeypatch.setattr(st, "ui_state", SimpleNamespace(light_sensor=reading))
   monkeypatch.setattr(st.device, "sleep_lit", True, raising=False)
   view = st.SeeThrough()
-  view.draw, view.poll = Mock(), lambda: True
+  view.prepare = Mock(return_value=False)
   assert view.draw_asleep(2160, 1080)
-  assert view.draw.call_args.args[1] == pytest.approx(light)
+  assert view.prepare.call_args.args == (pytest.approx(light),)
 
 
 def test_one_ui_cycle_is_several_smooth_frames(monkeypatch):
@@ -427,7 +488,7 @@ def test_one_ui_cycle_is_several_smooth_frames(monkeypatch):
   monkeypatch.setattr(st, "ui_state", SimpleNamespace(light_sensor=98.0))
   monkeypatch.setattr(st.device, "sleep_lit", True, raising=False)
   view = st.SeeThrough()
-  view.draw, view.poll = Mock(), Mock(side_effect=[True, False, True])  # a stale picture is not shown
+  view.draw, view.prepare = Mock(), Mock(side_effect=[True, False, True])  # a stale picture is not shown
   assert view.draw_asleep(2160, 1080)
   assert rl.end_drawing.call_count == 3 and view.draw.call_count == 2
   assert [c.args[0] for c in rl.set_target_fps.call_args_list] == [60, 20]  # the awake UI keeps its own pace
