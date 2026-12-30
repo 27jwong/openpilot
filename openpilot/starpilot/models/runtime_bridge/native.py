@@ -47,6 +47,15 @@ def source_hash(root: Path) -> str:
   return digest.hexdigest()
 
 
+def _let_screen_cut_in(ops_qcom) -> None:
+  """Make this tinygrad follow launch_env.sh, which ranks the models below the screen; it has the screen's own rank built in.
+
+  At equal rank every drawing waits until both models are done, which cut See-Through Screen from 52 pictures a second to 32.
+  """
+  flag, priority = ops_qcom.flag, int(os.environ.get('QCOM_PRIORITY', '8'))
+  ops_qcom.flag = lambda name, value: flag(name, priority if name == 'KGSL_CONTEXT_PRIORITY' else value)
+
+
 def activate(role: str, cache_root: Path | None = None) -> None:
   global _role, _guard
   if role not in ('driving', 'monitoring') or _role is not None or runtime.selected_legacy():
@@ -73,6 +82,9 @@ def activate(role: str, cache_root: Path | None = None) -> None:
   _guard = ctypes.CDLL(str(runtime._library('libbounded_wait.so')))
   _guard.starpilot_wait_calls.restype = ctypes.c_uint64
   DLL._loaded_['starpilot_wait'] = _guard
+  from tinygrad.runtime import ops_qcom
+
+  _let_screen_cut_in(ops_qcom)
   _role = role
 
 
@@ -172,10 +184,7 @@ def prepare(role: str) -> bool:
     if fixed and prefs['small'] != manager.DEFAULT_SMALL:
       _download = _native_download(prefs)
     if not fixed or prefs['small'] != manager.DEFAULT_SMALL and _download is None:
-      # Native monitoring uses KGSL priority 8 whatever else is selected, Jetlink included. At 12, it can preempt
-      # catalog inference every frame.
-      if not _legacy_monitoring(HARDWARE.get_device_type(), prefs) and os.environ.get('QCOM_PRIORITY') == '12':
-        os.environ['QCOM_PRIORITY'] = '8'
+      # Both models must rank the same, or monitoring interrupts this one every frame. Both follow QCOM_PRIORITY.
       runtime.prepare(role)
       return False
   elif role == 'monitoring' and HARDWARE.get_device_type() == 'tizi':

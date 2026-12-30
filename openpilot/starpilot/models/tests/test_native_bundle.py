@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,7 +48,7 @@ def test_native_only_for_bundled_small(tmp_path, monkeypatch, other):
   bundled = other in (None, "download")
   assert native.prepare("driving") == bundled
   assert calls == [("native" if bundled else "legacy", "driving")]
-  assert os.environ["QCOM_PRIORITY"] == ("12" if bundled else "8")
+  assert os.environ["QCOM_PRIORITY"] == "12"
 
 
 def test_inventory_rejects_link(tmp_path):
@@ -84,10 +85,26 @@ def test_chronos_monitoring_runtime(monkeypatch, device, small, big, randomizer,
   assert calls == [("legacy" if legacy else "native", "monitoring")]
 
 
+@pytest.mark.parametrize("setting,rank", [("12", 12), ("4", 4), (None, 8)])
+def test_native_models_rank_as_launch_env_says(monkeypatch, setting, rank):
+  if setting is None:
+    monkeypatch.delenv("QCOM_PRIORITY", raising=False)
+  else:
+    monkeypatch.setenv("QCOM_PRIORITY", setting)
+  ops_qcom = SimpleNamespace(flag=lambda name, value: (name, value))
+  native._let_screen_cut_in(ops_qcom)
+  assert ops_qcom.flag("KGSL_CONTEXT_PRIORITY", 8) == ("KGSL_CONTEXT_PRIORITY", rank)
+  assert ops_qcom.flag("KGSL_MEMALIGN", 12) == ("KGSL_MEMALIGN", 12)
+
+
+def test_launch_env_ranks_the_models_below_the_screen():
+  assert "export QCOM_PRIORITY=12" in (Path(native.__file__).parents[4] / "launch_env.sh").read_text()
+
+
 @pytest.mark.parametrize("device,model,priority,expected", [
-  ("mici", "spz_polaris_vega", "12", "8"),
-  ("tizi", "spz_polaris_vega2", "12", "8"),
-  ("tici", "spz_polaris_vega", "12", "8"),
+  ("mici", "spz_polaris_vega", "12", "12"),
+  ("tizi", "spz_polaris_vega2", "12", "12"),
+  ("tici", "spz_polaris_vega", "12", "12"),
   ("mici", "spz_polaris_vega", "4", "4"),
   ("tizi", "chronos-1-1", "12", "12"),
 ])
