@@ -65,15 +65,16 @@ def carnival_startup(cp, requested, recv=None):
     if carnival_stock_hold().exists():
       # OnroadCycleRequested splits the recording. The hold alone selects stock, even if the snapshot is missing.
       details = {}
-      if local_can or cp.carFingerprint == CAR.KIA_CARNIVAL_2025:
-        try:
-          with carnival_stock_hold().open("rb") as f:
-            snapshot = json.loads(f.read(512))
-          if isinstance(snapshot, dict):
-            details["request_state"] = snapshot
-        except (OSError, ValueError, RecursionError):
-          pass
-      if local_can:
+      try:
+        with carnival_stock_hold().open("rb") as f:
+          snapshot = json.loads(f.read(512))
+        if isinstance(snapshot, dict):
+          details["request_state"] = snapshot
+      except (OSError, ValueError, RecursionError):
+        pass
+      if details.get("request_state", {}).get("response") == "left_park":
+        cloudlog.event(event, reason="left_park", **details)
+      elif local_can:
         cloudlog.event(event, reason="selective_takeover_unconfirmed", **details)
       else:
         cloudlog.event(event, reason="adas_conditions_not_correct", service=0x28, response=0x22, **details)

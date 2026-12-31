@@ -66,8 +66,8 @@ def run_carnival_startup(platform, unmarked, marked, scenario):
   selective = scenario.startswith("selective")
   full_mute = selective and platform != CAR.KIA_SORENTO_2024
   hybrid = platform == CAR.KIA_CARNIVAL_HEV_4TH_GEN
-  if scenario == "left_park" and platform != CAR.KIA_CARNIVAL_2025:
-    pytest.skip("Gas Carnival startup only")
+  if scenario == "left_park" and platform == CAR.KIA_NIRO_EV_2ND_GEN:
+    pytest.skip("Carnival startup only")
   if platform == CAR.KIA_NIRO_EV_2ND_GEN:
     stock = niro_interface(True, b"\xf1\x00SG2 ADRV 1.00 1.05 220609").CP
   elif platform == CAR.KIA_SORENTO_2024:
@@ -130,7 +130,7 @@ def run_carnival_startup(platform, unmarked, marked, scenario):
             return {(0x730, None): b"\x7f\x28\x22"}
           muted[0] = True
           if scenario in ("disable_negative", "restore_failure"):
-            if platform == CAR.KIA_CARNIVAL_2025:  # 0x22 in Park is tested separately above
+            if platform != CAR.KIA_NIRO_EV_2ND_GEN:  # 0x22 in Park is tested separately above
               return {(0x730, None): b"\x7f\x28\x31"}
             return {(0x730, None): b"\x7f\x28\x22"}
           if scenario == "disable_malformed":
@@ -186,7 +186,7 @@ def run_carnival_startup(platform, unmarked, marked, scenario):
       # Explicit synthetic delayed producer: stock has not been told to stop.
       for tick in range(1, 701):
         now[0] += 10_000_000
-        parked = selective or scenario == "parked_refusal" or (platform == CAR.KIA_CARNIVAL_2025 and scenario != "left_park")
+        parked = selective or scenario == "parked_refusal" or (platform != CAR.KIA_NIRO_EV_2ND_GEN and scenario != "left_park")
         frames = source_frames(card.CI, tick, parked=parked)
         state = card.CI.update([(now[0], [f for f in frames if f[0] not in excluded])])
         if selective and tick > 640:

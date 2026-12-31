@@ -1703,7 +1703,7 @@ class Car(VehicleKeepalive):
           self.publish_sendcan([], valid=False)
           return
         # The driver may have shifted out of Park during initialization. Leave factory ADAS untouched.
-        if (isinstance(classic, GenericHDA2Startup) and (classic.sorento or self.CP.carFingerprint == HYUNDAI_CAR.KIA_CARNIVAL_2025) and
+        if (isinstance(classic, GenericHDA2Startup) and classic.park_required and
             (not CS.standstill or CS.gearShifter != car.CarState.GearShifter.park)):
           self.publish_sendcan([], valid=False)
           return
@@ -2042,6 +2042,8 @@ class Car(VehicleKeepalive):
     if self.vehicle_startup.owner is not None:
       self.vehicle_startup.maintain(configured=self.startup_panda_configured())
       owner = self.vehicle_startup.owner
+      if getattr(owner, 'park_required', False):
+        owner.observe_gear(CS, time.clock_gettime_ns(time.CLOCK_BOOTTIME))
       if getattr(owner, 'carnival_can', None) is not None:
         owner.observe_carnival_can(self._deferred_radar_can, time.clock_gettime_ns(time.CLOCK_BOOTTIME), CS)
       if not self.ci_initialized and getattr(owner, 'stock_monitor', None) is not None:

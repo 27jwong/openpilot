@@ -223,6 +223,8 @@ class GenericHDA2Startup(RadarHDA2Startup):
     self.stock_monitor = None
     self.carnival_failure = None
     self.sorento = sorento_mes_long(cp)
+    self.park_required = self.sorento or carnival_long(cp)
+    self.left_park_ns = 0
     self.full_mute = carnival_replaces_adas(cp)
     self.carnival_can = (CarnivalLocalCan(require_rear=self.sorento, require_accessory=cp.carFingerprint == CAR.KIA_CARNIVAL_HEV_4TH_GEN)
                          if carnival_local_can(cp) else None)
@@ -278,6 +280,18 @@ class GenericHDA2Startup(RadarHDA2Startup):
         self.restored = False
       self._wait_for_stock(self.ci, now_ns=now_ns, expired=expired, rear_lost=rear_lost)
 
+  def observe_gear(self, state, now_ns):
+    if (not self.park_required or self.outcome is not Outcome.PENDING or not self.published or
+        self.session_attempted or self.disable_attempted):
+      return
+    if not state.canValid or state.gearShifter in (CarState.GearShifter.park, CarState.GearShifter.unknown):
+      self.left_park_ns = 0
+    elif not self.left_park_ns:
+      self.left_park_ns = now_ns
+    elif now_ns - self.left_park_ns >= 300_000_000:
+      self.disable_response = 'left_park'
+      self._wait_for_stock(self.ci)
+
   def _wait_for_stock(self, ci, *, now_ns=0, expired=None, rear_lost=False):
     local = self.carnival_can
     if local is not None:
@@ -291,6 +305,8 @@ class GenericHDA2Startup(RadarHDA2Startup):
       if self.sorento:
         self.carnival_failure.update(conflict_addr=local.conflict_addr, rear_lost=rear_lost,
                                      acc_fault=ci.CS.out.accFaulted, cruise_enabled=ci.CS.out.cruiseState.enabled)
+    elif self.disable_response == 'left_park':
+      self.carnival_failure = {"response": self.disable_response}
     self.outcome = Outcome.STOCK_RESTART_PENDING
     self.floor_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     self.stock_monitor = type(ci)(self.stock_cp)
@@ -405,7 +421,8 @@ class GenericHDA2Startup(RadarHDA2Startup):
     state = self.stock_monitor.update(can_list)
     # Wait for the diagnostic session to expire and verify live factory SCC
     # and camera traffic independently of the LONG parser.
-    return (now_ns - self.floor_ns >= 5_500_000_000 and state.standstill and state.gearShifter == CarState.GearShifter.park and
+    settle_ns = 300_000_000 if self.disable_response == 'left_park' else 5_500_000_000
+    return (now_ns - self.floor_ns >= settle_ns and state.standstill and state.gearShifter != CarState.GearShifter.unknown and
             not state.accFaulted and not state.cruiseState.enabled and self.sources_current(self.stock_monitor, now_ns))
 
   def before_control(self, **context):
