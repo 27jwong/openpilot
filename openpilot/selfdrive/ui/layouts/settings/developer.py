@@ -3,6 +3,7 @@ from collections.abc import Callable
 from openpilot.common.params import Params
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import KEY as HOLD_KEY, LABEL as HOLD_LABEL, DESCRIPTION as HOLD_DESCRIPTION
 from openpilot.starpilot.car.hyundai.aol import ioniq6_alpha_long_available
+from openpilot.starpilot.ui import carnival_alpha_long
 from openpilot.starpilot.car.ford.longitudinal_preferences import release_long_available as ford_release_long_available
 from opendbc.car.volkswagen.meb_modes import MEB_CARS, settings_capable as meb_settings_capable
 from openpilot.starpilot.car.volkswagen.preferences import stock_long_requested
@@ -46,6 +47,15 @@ def _volvo_v40_alpha_long_warning() -> str:
   from openpilot.starpilot.car.volvo.vehicle_settings import ALPHA_LONG_WARNING, is_v40
   cp = ui_state.CP
   return " " + ALPHA_LONG_WARNING if cp is not None and is_v40(cp.carFingerprint) else ""
+
+
+def _alpha_long_description() -> str:
+  text = tr(DESCRIPTIONS["alpha_longitudinal"]) + _volvo_v40_alpha_long_warning()
+  cp = ui_state.CP
+  if cp is not None and carnival_alpha_long.applies(cp.carFingerprint, cp.flags):
+    text = f"<b>{tr(carnival_alpha_long.WARNING)}</b><br><br>" + text.split("<br><br>", 1)[-1]
+  return text
+
 
 class DeveloperLayout(Widget):
   def __init__(self, on_open_arabesque: Callable | None = None, arabesque_available: Callable[[], bool] = lambda: False):
@@ -95,7 +105,7 @@ class DeveloperLayout(Widget):
 
     self._alpha_long_toggle = toggle_item(
       lambda: tr("openpilot Longitudinal Control (Alpha)"),
-      description=lambda: tr(DESCRIPTIONS["alpha_longitudinal"]) + _volvo_v40_alpha_long_warning(),
+      description=_alpha_long_description,
       initial_state=self._params.get_bool("AlphaLongitudinalEnabled"),
       callback=self._on_alpha_long_enabled,
       enabled=lambda: ui_state.is_offroad(),

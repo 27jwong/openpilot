@@ -183,6 +183,31 @@ def test_alpha_longitudinal_has_one_plain_description(monkeypatch):
   assert description(replace(row, available=False, reason='Current vehicle status unavailable')) == expected + ' Current vehicle status unavailable'
 
 
+def test_carnival_with_hda2_names_the_safety_features_alpha_longitudinal_turns_off(monkeypatch):
+  from types import SimpleNamespace
+  from typing import cast
+  from opendbc.car.hyundai.values import HyundaiFlags
+  from openpilot.starpilot.ui import carnival_alpha_long, feature_settings_owner as owner_module
+  from openpilot.starpilot.ui.vehicle_bool import confirmation_question
+  monkeypatch.setattr(owner_module, 'read_saved', lambda *args: (b'0', True))
+  hda2 = int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_LKA_STEER_MSG)
+  for car, flags, warned in (('KIA_CARNIVAL_2025', hda2, True), ('KIA_CARNIVAL_2025', int(HyundaiFlags.CANFD), False),
+                             ('KIA_CARNIVAL_HEV_4TH_GEN', hda2, True), ('KIA_CARNIVAL_HEV_4TH_GEN', int(HyundaiFlags.CANFD), False),
+                             ('KIA_CARNIVAL_4TH_GEN', hda2, False), ('HYUNDAI_IONIQ_6', hda2, False)):
+    capability = (car, 'hyundai', flags)
+    owner = SimpleNamespace(_alpha_long_capability=lambda value=capability: value, params=object(),
+                            authority=lambda name: True, vehicle_fingerprint=lambda value=car: value)
+    row = owner_module.FeatureSettingsOwner._alpha_long_rows(cast(owner_module.FeatureSettingsOwner, owner), True)[0]
+    question = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='On', vehicle_fingerprint=car, capability=capability))
+    off = confirmation_question(SimpleNamespace(key='AlphaLongitudinalEnabled', value='Off', vehicle_fingerprint=car, capability=capability))
+    for text in (row.reason, description(row), question):
+      assert (carnival_alpha_long.WARNING in text) == warned
+      assert ('ay disable factory' in text or 'may be disabled' in text) != warned
+    assert carnival_alpha_long.WARNING not in off
+  for feature in ('blind-spot warning', 'rear cross-traffic warning', 'factory automatic emergency braking'):
+    assert feature in carnival_alpha_long.WARNING
+
+
 def test_a_tesla_says_what_alpha_longitudinal_does_on_it_and_other_cars_keep_the_shared_text():
   def alpha(*capability):
     return purpose(FeatureRow('AlphaLongitudinalEnabled', 'Alpha Longitudinal', 'Off', capability=capability or None))

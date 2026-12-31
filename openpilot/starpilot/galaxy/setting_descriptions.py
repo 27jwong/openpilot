@@ -3,6 +3,7 @@
 Rows and their availability still come from the canonical feature owners.
 This presentation catalog supplies the purpose before any genuine prerequisite.
 """
+from openpilot.starpilot.ui import carnival_alpha_long
 from openpilot.starpilot.ui.long_profile_feature import CATEGORY_HELP, VALUE_HELP
 from openpilot.starpilot.galaxy.tesla_vehicle_text import WAKE_DESCRIPTION, alpha_long_description, is_tesla
 from openpilot.starpilot.ui.feature_settings_state import SLC_OFFSET_KEYS
@@ -388,6 +389,8 @@ def purpose(row):
     return field[-1] if field is not None else None
   if key == 'AlphaLongitudinalEnabled' and is_tesla((row.capability or ('',))[0]):
     return alpha_long_description(row.capability[0])
+  if key == 'AlphaLongitudinalEnabled' and carnival_alpha_long.applies_to_capability(row.capability):
+    return DESCRIPTIONS[key].replace('May disable factory Automatic Emergency Braking.', carnival_alpha_long.WARNING)
   if key in DESCRIPTIONS:
     return DESCRIPTIONS[key]
   if key.startswith(('wheel:', 'conditional:button:')):

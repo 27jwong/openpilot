@@ -3,6 +3,7 @@
 from openpilot.starpilot.car.hyundai.settings import AEB_ICON_KEYS
 from openpilot.starpilot.car.volkswagen.preferences import MUTE_CLUSTER_TAKEOVER
 from openpilot.starpilot.car.volvo import vehicle_settings as volvo_vehicle_settings
+from openpilot.starpilot.ui import carnival_alpha_long
 
 VEHICLE_BOOL_KEYS = frozenset((*AEB_ICON_KEYS.values(),
                               MUTE_CLUSTER_TAKEOVER, "KonaRadarTesting", "AlphaLongitudinalEnabled", "SubaruAvhStartup", "SubaruStopStartOff", "SubaruSNG",
@@ -36,6 +37,9 @@ def confirmation_question(request):
                 "Automatic Emergency Braking may be disabled; exact startup checks still apply.")
     if request.value == "On" and volvo_vehicle_settings.is_v40(getattr(request, "vehicle_fingerprint", None)):
       question += " " + volvo_vehicle_settings.ALPHA_LONG_WARNING
+    if request.value == "On" and carnival_alpha_long.applies_to_capability(getattr(request, "capability", None)):
+      question = question.replace("Automatic Emergency Braking may be disabled; exact startup checks still apply.",
+                                  carnival_alpha_long.WARNING + " Exact startup checks still apply.")
     return question
   if request.key == MUTE_CLUSTER_TAKEOVER:
     return ("Mute the cluster takeover chime and message after the next startup?" if request.value == "On" else

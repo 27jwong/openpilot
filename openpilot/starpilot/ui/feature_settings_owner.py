@@ -8,6 +8,7 @@ Reset and migration actions additionally require a parked vehicle.
 from __future__ import annotations
 
 from openpilot.starpilot.car.hyundai.settings import AEB_ICON_KEYS
+from openpilot.starpilot.ui import carnival_alpha_long
 from openpilot.starpilot.ui.feature_profile_edit import (
   edit_document,
   PRESETS as PRESETS,
@@ -249,7 +250,8 @@ class FeatureSettingsOwner:
       ('Off', 'On') if valid else (), default_value='Off', capability=capability, vehicle_fingerprint=self.vehicle_fingerprint(),
       available=valid and parked and self.authority('parked_preferences') and self.authority('preferences'),
       reason='Let StarPilot control acceleration and braking instead of factory ACC. ' +
-             'Takes effect next drive. May disable factory Automatic Emergency Braking.' +
+             'Takes effect next drive. ' + (carnival_alpha_long.WARNING if carnival_alpha_long.applies_to_capability(capability) else
+                                            'May disable factory Automatic Emergency Braking.') +
              (' ' + volvo_vehicle_settings.ALPHA_LONG_WARNING if volvo_vehicle_settings.is_v40(self.vehicle_fingerprint()) else ''),
       level=SettingLevel.SIMPLE),)
 

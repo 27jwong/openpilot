@@ -4,11 +4,12 @@ from openpilot.starpilot.longitudinal.enhanced_stop_hold import KEY as HOLD_KEY,
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.starpilot.ui.umbra.menu_rows import ReadingPage as NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle, BigParamControl, BigCircleParamControl, GreyBigButton
-from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigInputDialog, BigConfirmationCircleButton
+from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigInputDialog, BigConfirmationCircleButton, SettingDescriptionDialog
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state, live_params
 from openpilot.starpilot.car.hyundai.aol import ioniq6_alpha_long_available
+from openpilot.starpilot.ui import carnival_alpha_long
 from openpilot.starpilot.car.ford.longitudinal_preferences import release_long_available as ford_release_long_available
 from opendbc.car.volkswagen.meb_modes import MEB_CARS, settings_capable as meb_settings_capable
 from openpilot.starpilot.car.volkswagen.preferences import stock_long_requested
@@ -16,7 +17,7 @@ from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
 
 
 class AlphaLongConfirmPage(NavScroller):
-  def __init__(self, on_confirm: Callable[[], None], *, system_long_default: bool = False):
+  def __init__(self, on_confirm: Callable[[], None], *, system_long_default: bool = False, safety_off: bool = False):
     super().__init__()
 
     accept = BigConfirmationCircleButton("enable alpha\nlongitudinal",
@@ -26,7 +27,8 @@ class AlphaLongConfirmPage(NavScroller):
     self._scroller.add_widgets([
       GreyBigButton("enabling alpha longitudinal", "scroll to continue",
                     gui_app.texture("icons_mici/setup/warning.png", 64, 64)),
-      GreyBigButton("", "WARNING: alpha longitudinal control may disable Automatic Emergency Braking (AEB)"),
+      *(GreyBigButton("", text) for text in (carnival_alpha_long.CARDS if safety_off else
+        ("WARNING: alpha longitudinal control may disable Automatic Emergency Braking (AEB)",))),
       GreyBigButton("", "Use StarPilot speed control instead of stock adaptive cruise control." if system_long_default else
                     "On this car, openpilot defaults to the stock system's built-in ACC."),
       GreyBigButton("", "This requests openpilot longitudinal control after a verified vehicle takeover at startup."),
@@ -192,6 +194,9 @@ class DeveloperLayoutMici(NavScroller):
         self._alpha_long_toggle.set_visible(False)
       else:
         self._alpha_long_toggle.set_visible(True)
+      if carnival_alpha_long.applies(ui_state.CP.carFingerprint, ui_state.CP.flags):
+        self._alpha_long_toggle.set_long_press_callback(
+          lambda: gui_app.push_widget(SettingDescriptionDialog("alpha longitudinal", carnival_alpha_long.DETAILS)))
 
     else:
       self._alpha_long_toggle.set_visible(False)
@@ -228,7 +233,8 @@ class DeveloperLayoutMici(NavScroller):
       # Don't show enabled state until confirm
       self._alpha_long_toggle.set_checked(False)
       page = (AlphaLongConfirmPage(lambda: do_toggle(True), system_long_default=True) if meb_settings_capable(ui_state.CP)
-              else AlphaLongConfirmPage(lambda: do_toggle(True)))
+              else AlphaLongConfirmPage(lambda: do_toggle(True), safety_off=ui_state.CP is not None and
+                                        carnival_alpha_long.applies(ui_state.CP.carFingerprint, ui_state.CP.flags)))
       gui_app.push_widget(page)
     else:
       do_toggle(False)
