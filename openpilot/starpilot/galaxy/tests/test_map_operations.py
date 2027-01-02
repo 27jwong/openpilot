@@ -8,8 +8,9 @@ import threading
 import unittest
 
 from openpilot.starpilot.galaxy.access import GalaxyAccessOwner
-from openpilot.starpilot.galaxy.map_operations import MapOperations
+from openpilot.starpilot.galaxy.map_operations import MapOperationError, MapOperations
 from openpilot.starpilot.galaxy.server import make_server
+from openpilot.starpilot.maps.operation_owner import request_operation
 
 
 class MapOperationsHTTPTest(unittest.TestCase):
@@ -175,3 +176,12 @@ class MapOperationsHTTPTest(unittest.TestCase):
     self.assertIn(starts[0][0], (200, 401))  # Revocation may win before the response is sent.
     self.assertEqual(self.request('/api/maps/start', payload=self.start_payload())[0], 401)
     self.assertEqual(len(self.calls), 1)
+
+  def test_car_on_is_reported_instead_of_starting_up(self):
+    with tempfile.TemporaryDirectory() as directory:
+      missing = Path(directory) / 'operations.sock'
+      for car_on, code in ((True, 'car_on'), (False, 'owner_unavailable'), (None, 'owner_unavailable')):
+        operations = MapOperations(lambda command: request_operation(command, socket_path=missing), car_on=lambda value=car_on: value)
+        with self.subTest(car_on=car_on), self.assertRaises(MapOperationError) as caught:
+          operations.request('setup')
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, code))

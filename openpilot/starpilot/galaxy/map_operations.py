@@ -41,9 +41,16 @@ def validate_action(operation: str, payload: object) -> dict:
   return {'version': 1, 'op': operation, **fields}
 
 
+def _car_on() -> bool | None:
+  from openpilot.common.params import Params
+  from openpilot.starpilot.galaxy.restart_needs import read_car_on
+  return read_car_on(Params())
+
+
 class MapOperations:
-  def __init__(self, request=None):
+  def __init__(self, request=None, car_on=_car_on):
     self._request = request
+    self._car_on = car_on
 
   def request(self, operation: str, payload: dict | None = None) -> dict:
     if operation in ('catalog', 'status', 'setup') and payload is None:
@@ -67,7 +74,7 @@ class MapOperations:
           type(owner_error.get('code')) is not str or re.fullmatch(r'[a-z_]{1,64}', owner_error['code']) is None):
         raise ValueError('Invalid owner error')
     except (OSError, RuntimeError, ValueError) as error:
-      raise MapOperationError(503, 'owner_unavailable') from error
+      raise MapOperationError(503, 'car_on' if self._car_on() is True else 'owner_unavailable') from error
     code = owner_error['code']
     status = 400 if code in ('invalid_request', 'invalid_region', 'invalid_budget') else (
       409 if code in ('busy', 'selection_changed', 'not_parked', 'operation_changed') else 503)

@@ -19,6 +19,7 @@ const ACTION_ERRORS = {
 }
 // 503 codes that mean "not ready yet" rather than a hard failure.
 const SERVICE_PENDING = new Set(["owner_unavailable", "unavailable"])
+const CAR_ON = "Turn the car off to download or manage offline maps. Maps you already downloaded stay saved."
 const PACKAGE_DETAILS = {
   ready: "Map software passed its checks.",
   missing_binary: "The device is missing the software that prepares offline maps.",
@@ -165,6 +166,7 @@ export class MapOperationsClient {
           throw new Error("Offline map package is unavailable on this device.")
         if (Object.hasOwn(CATALOG_ERRORS, body?.code))
           throw new Error(CATALOG_ERRORS[body.code])
+        if (body?.code === "car_on") throw new Error(CAR_ON)
         if (SERVICE_PENDING.has(body?.code))
           throw new Error("Offline maps are starting up. Reconnecting automatically…")
         throw new Error(typeof body?.error === "string" && body.error ? body.error : "Offline maps are unavailable. Try again shortly.")
@@ -321,8 +323,9 @@ export const MapOperationsPanel = {
     russianRegions() { return this.regions.filter((item) => item.token.startsWith("ru_district.")) },
     otherRegions() { return this.regions.filter((item) => !item.token.startsWith("ca_province.") && !item.token.startsWith("ru_district.")) },
     running() { return ["transferring", "validating", "selecting"].includes(this.operation?.state) },
+    carOn() { return this.mode === "local" && this.error === CAR_ON },
     needsSupport() {
-      return this.mode === "local" && Boolean(this.error || this.operation?.errorCode || this.setup?.packageReady === false)
+      return this.mode === "local" && this.error !== CAR_ON && Boolean(this.error || this.operation?.errorCode || this.setup?.packageReady === false)
     },
     packageDetail() {
       if (this.setup?.packageReady && this.catalogError)
@@ -362,6 +365,7 @@ export const MapOperationsPanel = {
         <template v-else>
           <template v-if="setup"><p role="status">{{ setup.packageReady ? 'Map service ready.' : 'Map service setup required.' }} {{ setup.snapshotReady ? 'An offline map database is saved and selected for the next Maps service start.' : setup.packageReady && !catalogError ? 'Choose a region to download its maps.' : '' }}</p>
             <p class="gx-note">{{ formatBytes(setup.freeDiskBytes) }} available storage. {{ setup.parked ? 'Parked downloads available.' : 'Park to download maps.' }}</p></template>
+          <GxNotice title="Available when the car is off" v-if="carOn">{{ error }}</GxNotice>
           <GxNotice tone="danger" title="OpenStreetMap maps error" v-if="needsSupport">
             <p v-if="error && !(setup?.packageReady && error === 'Offline map package is unavailable on this device.')">{{ error }}</p>
             <p v-if="operation?.errorCode">{{ errorLabel(operation.errorCode) }} ({{ operation.errorCode }}).</p>
