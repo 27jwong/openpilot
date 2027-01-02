@@ -332,9 +332,13 @@ def create_intent(CP, settings):
 
   independent_cruise_buttons = independent_cruise_buttons_supported(CP)
   mixed_hda2_stock = _mixed_hda2_stock(CP)
-  intent = AolCardIntent(settings, explicit_latch=policy_for(CP).explicit_latch,
-                         independent_cruise_buttons=independent_cruise_buttons,
-                         preserve_unassigned_cancel=mixed_hda2_stock, confirm_main_available=mixed_hda2_stock)
+  owner = AolCardIntent
+  if CP.carFingerprint == HyundaiCAR.KIA_EV6_2025 and qualified_angle_aol(CP):
+    from openpilot.starpilot.car.hyundai.ev6_intent import StockEv6Hda2CardIntent
+    owner = StockEv6Hda2CardIntent
+  intent = owner(settings, explicit_latch=policy_for(CP).explicit_latch,
+                 independent_cruise_buttons=independent_cruise_buttons,
+                 preserve_unassigned_cancel=mixed_hda2_stock, confirm_main_available=mixed_hda2_stock)
   if CP.carFingerprint == HyundaiCAR.KIA_EV6_2025 and qualified_pe_long_aol(CP):
     # Wind MAIN engages cruise. Only an explicit MAIN binding should also toggle lateral.
     intent.default_main_toggle = False

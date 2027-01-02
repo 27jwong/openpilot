@@ -23,6 +23,21 @@ class StockEv6CardIntent(AolCardIntent):
                    native_rejection_ns=native_rejection_ns, standard_enabled=standard_enabled)
 
 
+class StockEv6Hda2CardIntent(AolCardIntent):
+  def __init__(self, settings, **kwargs):
+    super().__init__(settings, **kwargs)
+    self._cruise_enabled = False
+
+  def update(self, CS, **kwargs):
+    # A MAIN press that starts stock cruise keeps steering that is already on.
+    if (self.settings.default_physical_buttons and self.allowed_latch and not self.pause_lateral and
+        not self._cruise_enabled and not self._main_held and
+        any(event.type == ButtonType.mainCruise and event.pressed for event in CS.buttonEvents)):
+      self._main_held = True
+    self._cruise_enabled = bool(CS.cruiseState.enabled)
+    super().update(CS, **kwargs)
+
+
 class Ev6CardIntent(AolCardIntent):
   observe_stock_engagement = True
 
